@@ -1,0 +1,888 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+#
+# [tool.orcaslicer.plugin]
+# name = "Prism Paint"
+# author = "tazhis"
+# description = "Paint directional color blends on the whole model or on brushed regions."
+# version = "1.0.0"
+# ///
+
+import json
+import math
+import posixpath
+import re
+import shutil
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+
+PROJECT = "Metadata/project_settings.config"
+MODEL_SETTINGS = "Metadata/model_settings.config"
+MODEL = "3D/3dmodel.model"
+RANGES = "Metadata/layer_config_ranges.xml"
+CORE = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+PRODUCTION = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
+IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)
+MAX_FILAMENT_SLOTS = 32
+MAX_COLORS = 4
+GRADIENT_RATIOS = "0.9000,0.1000"
+import base64, hashlib, array, urllib.request, urllib.parse
+
+MIX_FIELDS = {
+    "filament_is_mixed": "0",
+    "filament_mixed_components": "",
+    "filament_mixed_sublayer_ratios": "",
+    "filament_mixed_gradient": "0",
+    "filament_mixed_gradient_range": "",
+    "filament_mixed_gradient_curve": "",
+    "filament_mixed_gradient_per_part": "0",
+}
+
+# These Orca material settings lack the filament_ prefix. Printer and process
+# arrays (including nozzle_diameter and the default profiles) are independent.
+MATERIAL_FIELDS = set("""
+    default_filament_colour required_nozzle_HRC pellet_flow_coefficient
+    volumetric_speed_coefficients temperature_vitrification nozzle_temperature
+    nozzle_temperature_initial_layer nozzle_temperature_range_low nozzle_temperature_range_high
+    cool_plate_temp textured_cool_plate_temp eng_plate_temp hot_plate_temp textured_plate_temp
+    cool_plate_temp_initial_layer textured_cool_plate_temp_initial_layer eng_plate_temp_initial_layer
+    hot_plate_temp_initial_layer textured_plate_temp_initial_layer supertack_plate_temp_initial_layer
+    supertack_plate_temp reduce_fan_stop_start_freq dont_slow_down_outer_wall slow_down_for_layer_cooling
+    fan_min_speed fan_max_speed enable_overhang_bridge_fan overhang_fan_speed overhang_fan_threshold
+    close_fan_the_first_x_layers close_additional_fan_first_x_layers first_x_layer_fan_speed
+    full_fan_speed_layer initial_layer_fan_speed additional_fan_full_speed_layer fan_cooling_layer_time
+    slow_down_layer_time slow_down_min_speed activate_air_filtration activate_air_filtration_during_print
+    activate_air_filtration_on_completion during_print_exhaust_fan_speed complete_print_exhaust_fan_speed
+    additional_cooling_fan_speed enable_pressure_advance pressure_advance adaptive_pressure_advance
+    adaptive_pressure_advance_model adaptive_pressure_advance_overhangs adaptive_pressure_advance_bridges
+    chamber_temperature support_material_interface_fan_speed internal_bridge_fan_speed ironing_fan_speed
+""".split())
+PRESET_GROUPS = (
+    "inherits_group", "different_settings_to_system", "compatible_machine_expression_group",
+    "compatible_process_expression_group",
+)
+
+
+class PaintError(ValueError):
+    pass
+
+
+def enabled(value):
+    return value in ("1", 1, "true", "True")
+
+
+def metadata(element, key, default=None):
+    node = element.find(f"metadata[@key='{key}']")
+    return node.get("value", default) if node is not None else default
+
+
+def read_project(archive):
+    if not {PROJECT, MODEL_SETTINGS, MODEL}.issubset(archive.namelist()):
+        raise PaintError("Open an editable project with a printable object in OrcaSlicer.")
+    if any(name.lower().endswith(".gcode") for name in archive.namelist()):
+        raise PaintError("Open the editable project in Prepare before running the gradient tool.")
+    config = json.loads(archive.read(PROJECT))
+    if config.get("printer_technology", "FFF") != "FFF":
+        raise PaintError("Select a filament printer before creating the gradient.")
+    colors = config.get("filament_colour", [])
+    presets = config.get("filament_settings_id", [])
+    types = config.get("filament_type", [])
+    if not colors or len(colors) != len(presets) or len(colors) != len(types):
+        raise PaintError("The project needs physical filament slots with assigned material presets.")
+    mixed = config.get("filament_is_mixed", [])
+    # Older project copies may give every virtual material its parent's index.
+    # Orca needs a distinct index for each material when expanding preset arrays.
+    indices = config.get("filament_self_index", [])
+    if len(indices) == len(colors):
+        for i, flag in enumerate(mixed[:len(indices)]):
+            if enabled(flag):
+                indices[i] = str(i + 1)
+    filaments = [
+        {"id": i + 1, "color": color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else "#999999",
+         "name": presets[i], "material": types[i]}
+        for i, color in enumerate(colors)
+        if i >= len(mixed) or not enabled(mixed[i])
+    ]
+    if len(filaments) < 2:
+        raise PaintError("Add at least two physical filament slots in OrcaSlicer and run the tool again.")
+
+    model = ET.fromstring(archive.read(MODEL))
+    settings = ET.fromstring(archive.read(MODEL_SETTINGS))
+    if model.get("unit", "millimeter") != "millimeter":
+        raise PaintError("The project must use millimeters.")
+
+    instances = {}
+    for item in model.findall(f"{CORE}build/{CORE}item"):
+        if item.get(PRODUCTION + "path"):
+            raise PaintError("The project uses an unsupported object reference.")
+        instances.setdefault(item.attrib["objectid"], []).append(item)
+    objects = []
+    for index, (model_id, items) in enumerate(instances.items(), 1):
+        obj = settings.find(f"object[@id='{model_id}']")
+        if obj is None or not any(item.get("printable", "1") == "1" for item in items):
+            continue
+        objects.append({"id": index, "model_id": model_id, "items": items, "settings": obj,
+                        "name": metadata(obj, "name", f"Object {index}")})
+    if not objects:
+        raise PaintError("The current project has no printable objects.")
+    return config, model, filaments, objects
+
+
+def transform(node):
+    value = node.get("transform")
+    matrix = tuple(map(float, value.split())) if value else IDENTITY
+    if len(matrix) != 12 or not all(map(math.isfinite, matrix)):
+        raise PaintError("The object has an invalid 3MF transform.")
+    return matrix
+
+
+def color_channels(color):
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+        color = "#999999"
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def mix_color(colors, recipe):
+    weighted = [(color_channels(colors[slot - 1]), share) for slot, share in recipe]
+    channels = [round(sum(rgb[channel] * share for rgb, share in weighted) / 100) for channel in range(3)]
+    return "#" + "".join(f"{value:02X}" for value in channels)
+
+
+def append_mixed_filaments(config, mixes, split=True):
+    count = len(config["filament_colour"])
+    sources = [recipe[0][0] - 1 for recipe, _ in mixes]
+    total = count + len(mixes)
+    if total > MAX_FILAMENT_SLOTS:
+        raise PaintError("OrcaSlicer has run out of mixed-filament slots. Use fewer transitions or remove unused mixes.")
+
+    for key, values in config.items():
+        if not isinstance(values, list):
+            continue
+        if key == "filament_self_index" and len(values) == count:
+            values.extend(str(slot) for slot in range(count + 1, total + 1))
+        elif len(values) == count and (key in MATERIAL_FIELDS or key.startswith("filament_")):
+            values.extend([values[source] for source in sources])
+        elif key in PRESET_GROUPS and len(values) == count + 2:
+            # One process entry, one entry per filament, then the printer entry.
+            values[-1:-1] = [values[source + 1] for source in sources]
+
+    for key, default in MIX_FIELDS.items():
+        values = config.setdefault(key, [])
+        values.extend([default] * (total - len(values)))
+
+    for offset, (recipe, is_gradient) in enumerate(mixes):
+        index = count + offset
+        color = mix_color(config["filament_colour"], recipe)
+        config["filament_colour"][index] = color
+        if "filament_multi_colour" in config:
+            values = config["filament_multi_colour"]
+            values.extend([""] * (total - len(values)))
+            values[index] = color
+        config["filament_is_mixed"][index] = "1"
+        config["filament_mixed_components"][index] = ",".join(str(slot) for slot, _ in recipe)
+        config["filament_mixed_sublayer_ratios"][index] = ",".join(f"{share / 100:.4f}" for _, share in recipe)
+        config["filament_mixed_gradient"][index] = "1" if is_gradient else "0"
+        config["filament_mixed_gradient_range"][index] = GRADIENT_RATIOS if is_gradient else ""
+        config["filament_mixed_gradient_curve"][index] = ""
+        config["filament_mixed_gradient_per_part"][index] = "1" if is_gradient else "0"
+
+    # The matrix is per nozzle, with rows and columns indexed by project slot.
+    # Only the real filaments carry purge values.
+    matrix = config.get("flush_volumes_matrix", [])
+    if matrix and mixes:
+        if len(matrix) % (count * count):
+            raise PaintError("Recalculate the flushing volumes in OrcaSlicer and run the tool again.")
+        config["flush_volumes_matrix"] = [
+            matrix[base + row * count + col] if row < count and col < count else "0"
+            for base in range(0, len(matrix), count * count)
+            for row in range(total) for col in range(total)
+        ]
+    vector = config.get("flush_volumes_vector", [])
+    if len(vector) == count * 2:
+        vector.extend(["0"] * (len(mixes) * 2))
+    config["enable_mixed_color_sublayer"] = "1" if split else "0"
+    # Orca otherwise reloads the base process preset's value on open.
+    differences = config.setdefault("different_settings_to_system", [""] * (total + 2))
+    if not differences:
+        differences.extend([""] * (total + 2))
+    process_keys = differences[0].split(";") if differences[0] else []
+    if "enable_mixed_color_sublayer" not in process_keys:
+        process_keys.append("enable_mixed_color_sublayer")
+    differences[0] = ";".join(process_keys)
+
+
+def fixed_mix_slots(config):
+    options = (config.get(key, []) for key in ("filament_is_mixed", "filament_mixed_components",
+                                               "filament_mixed_sublayer_ratios", "filament_mixed_gradient"))
+    recipes = {}
+    for slot, (mixed, components, ratios, gradient) in enumerate(zip(*options), 1):
+        if not enabled(mixed) or enabled(gradient):
+            continue
+        try:
+            ids = tuple(map(int, components.split(",")))
+            shares = tuple(float(value) * 100 for value in ratios.split(","))
+            weights = tuple(round(share) for share in shares)
+        except (ValueError, OverflowError):
+            continue
+        if (len(ids) == len(weights) and sum(weights) == 100 and
+                all(math.isclose(share, weight) for share, weight in zip(shares, weights))):
+            recipes.setdefault(tuple(sorted(zip(ids, weights))), slot)
+    return recipes
+
+
+def write_copy(archive, source, changes, label="gradient"):
+    # Exclusive creation protects the original and any previously exported copies.
+    numbered = 1
+    while True:
+        suffix = "" if numbered == 1 else f"-{numbered}"
+        output = source.with_name(f"{source.stem}-{label}{suffix}.3mf")
+        try:
+            output_file = output.open("xb")
+            break
+        except FileExistsError:
+            numbered += 1
+    try:
+        with output_file, ZipFile(output_file, "w", compression=ZIP_DEFLATED) as result:
+            for entry in archive.infolist():
+                name = entry.filename
+                if name in changes:
+                    continue
+                if name.endswith("/"):
+                    result.writestr(name, b"")
+                    continue
+                with (archive.open(entry) as incoming,
+                      result.open(name, "w", force_zip64=entry.file_size >= 2**30) as outgoing):
+                    shutil.copyfileobj(incoming, outgoing)
+            for name, data in changes.items():
+                result.writestr(name, data)
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+    return output
+
+
+# Only read AFC spool information from the printer configured at installation.
+class LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def loaded_spools(host):
+    if not re.fullmatch(r'https?://[\w.\-]+(?::\d+)?',host):
+        raise PaintError("No printer configured.")
+    client=urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+    def get(route):
+        with client.open(host+route,timeout=3) as res:
+            return json.loads(res.read(512000))['result']
+    names=[n for n in get('/printer/objects/list')['objects'] if n.startswith(('AFC_lane ','AFC_stepper '))]
+    if not names:
+        raise PaintError('No AFC lanes reported.')
+    query='&'.join(urllib.parse.quote(n)+'=color,material,map,prep,load,tool_loaded,extruder' for n in names)
+    lanes={}
+    for lane in get('/printer/objects/query?'+query)['status'].values():
+        if not (lane.get('load') or lane.get('tool_loaded') or lane.get('prep')): continue
+        color=str(lane.get('color','')).upper()
+        if not re.fullmatch('#[0-9A-F]{6}',color): continue
+        tools=lane.get('map') or []
+        if isinstance(tools,str):tools=[tools]
+        for t in tools:
+            if re.fullmatch(r'T[0-9]+',t):
+                lanes[int(t[1:])+1]=(color,str(lane.get('material','')).upper())
+    return lanes
+
+
+def match_lanes(physical,lanes):
+    # Prefer exact color+material, then the matching physical slot number.
+    left={f['id']:f for f in physical}
+    result=[]
+    used=set()
+    for exact in (True,False):
+        for k,(color,mat) in sorted(lanes.items()):
+            if k in used:continue
+            choices=[f for f in left.values() if f['material'].upper()==mat and
+                     (f['color'].upper()==color if exact else f['id']==k)]
+            if choices:
+                f=min(choices,key=lambda it:it['id']!=k)
+                result.append(dict(f,color=color,tool=k-1))
+                used.add(k)
+                left.pop(f['id'])
+    return sorted(result,key=lambda f:f['tool'])
+
+
+def point(p,m):
+    x,y,z=p
+    return tuple(x*m[i]+y*m[i+3]+z*m[i+6]+m[i+9] for i in range(3))
+
+
+def children(a,b,c):
+    def mid(p,q):return tuple((x+y)*.5 for x,y in zip(p,q))
+    d,e,f=mid(a,b),mid(b,c),mid(c,a)
+    return ((a,d,f),(d,b,e),(e,c,f),(d,e,f))
+
+
+def parts(z,project,oid):
+    cfg,model,fs,objects=project
+    obj=next(o for o in objects if o["id"]==oid)
+    items=[i for i in obj["items"] if i.get('printable','1')=='1']
+    if len(items)!=1 or len(obj['items'])!=1:
+        raise PaintError("Make this instance independent in Prepare before painting.")
+    build=transform(items[0])
+    root=model.find(f"{CORE}resources/{CORE}object[@id='{obj['model_id']}']")
+    comps=root.findall(f'{CORE}components/{CORE}component')
+    settings=obj['settings'].findall('part')
+    refs=[]
+    for comp in comps or [None]:
+        path=MODEL
+        key=obj['model_id']
+        local=IDENTITY
+        if comp is not None:
+            rel=comp.get(PRODUCTION+'path')
+            if rel:path=posixpath.normpath(posixpath.join('3D',rel)).lstrip('/')
+            key=comp.get('objectid')
+            local=transform(comp)
+            if sum(1 for i in model.iter(CORE+'component') if i.get('objectid')==key and i.get(PRODUCTION+'path')==rel)>1:
+                raise PaintError('Shared geometry. Make the model independent first.')
+        setting=next((p for p in settings if p.get('id')==key),None)
+        if setting is not None and setting.get('subtype','normal_part')!='normal_part':continue
+        refs.append((path,key,local))
+    for path,key,local in refs:
+        raw=z.read(path)
+        for match in re.finditer(rb'<object\b[^>]*\bid=["\x27](\d+)["\x27][^>]*>.*?</object>',raw,re.S):
+            if match[1].decode()!=key:continue
+            data=match[0]
+            def vertices():
+                for v in re.finditer(rb'<vertex\s+[^>]*>',data):
+                    attr=dict(re.findall(rb'([xyz])="([^"]+)"',v[0]))
+                    yield point(point(tuple(float(attr[i]) for i in (b'x',b'y',b'z')),local),build)
+            verts=list(vertices())
+            if not verts:raise PaintError("Open a mesh model with no nested assemblies.")
+            yield path,match.start(),match.end(),data,verts
+            break
+        else:raise PaintError('Could not find mesh in the exported 3MF.')
+
+
+TRI=re.compile(rb'<triangle\s+[^>]*>')
+IDX=re.compile(rb'\bv([123])="(\d+)"')
+PAINT=re.compile(rb'\s+paint_color="([^"]*)"')
+def vertices_of(tag,vs):
+    ids=IDX.findall(tag)
+    if len(ids)!=3: raise PaintError('Invalid triangle in model.')
+    return tuple(vs[int(k)] for _,k in sorted(ids))
+
+
+def subdivisions(abc,step,depth=0):
+    a,b,c=abc
+    if depth>=7 or max(math.dist(a,b),math.dist(b,c),math.dist(c,a))<=step:
+        yield abc
+    else:
+        for child in children(*abc):yield from subdivisions(child,step,depth+1)
+
+
+def bounds(mesh):
+    vs=[p for _,_,_,_,verts in mesh for p in verts]
+    if not vs:raise PaintError("No printable mesh in this object.")
+    lo=[min(v[i] for v in vs) for i in range(3)]
+    hi=[max(v[i] for v in vs) for i in range(3)]
+    size=max(b-a for a,b in zip(lo,hi))
+    if size<=0:raise PaintError('Object is empty.')
+    return size
+
+
+def preview(mesh):
+    size=bounds(mesh)
+    step=max(size/85,.35)
+    for attempt in range(9):
+        buf=array.array('f')
+        topology=array.array('I')
+        offset=0
+        for _,_,_,data,vs in mesh:
+            for tag in TRI.finditer(data):
+                before=len(buf)
+                for abc in subdivisions(vertices_of(tag[0],vs),step):
+                    for p in abc:buf.extend(p)
+                topology.extend(offset+int(k) for _,k in sorted(IDX.findall(tag[0])))
+                topology.append((len(buf)-before)//9)
+                if len(buf)>9*650000:break
+            offset+=len(vs)
+            if len(buf)>9*650000:break
+        if len(buf)<=9*650000:break
+        step*=1.7
+        if attempt==8:raise PaintError('Simplify this model to fewer than 650,000 triangles in Prepare.')
+    if not buf:raise PaintError('No triangles found.')
+    return base64.b64encode(buf.tobytes()).decode(),step,len(buf)//9,base64.b64encode(topology.tobytes()).decode()
+
+
+def code(slot):
+    if slot<3:return '048'[slot]
+    return f'{slot-3:X}C' if slot<=17 else f'{slot-18:X}FC'
+
+
+def ramp(config,allowed,regions):
+    known=fixed_mix_slots(config)
+    mixes=[]
+    plans=[]
+    total=len(config['filament_colour'])
+    materials=set()
+    for region in regions:
+        ids=region['ids']
+        if not 2<=len(ids)<=4 or len(set(ids))!=len(ids) or any(k not in allowed for k in ids):
+            raise PaintError('Choose 2–4 different loaded spools for each blend.')
+        materials.update(allowed[i]['material'] for i in ids)
+        if len(materials)!=1 or not all(materials):raise PaintError('Use one material type across all regions.')
+        if region['loop']:ids=ids+[ids[0]]
+        n=region['steps']
+        if n not in (2,3,4,5,6,8,10):raise PaintError('Invalid steps.')
+        colors=[code(ids[0])]
+        for a,b in zip(ids,ids[1:]):
+            for i in range(1,n):
+                w=round(100*i/n)
+                recipe=tuple(sorted(((a,100-w),(b,w))))
+                if recipe not in known:
+                    mixes.append((recipe,False))
+                    known[recipe]=total+len(mixes)
+                colors.append(code(known[recipe]))
+            colors.append(code(b))
+        axis=region['axis']
+        if len(axis)!=3 or not all(math.isfinite(v) for v in axis) or abs(math.hypot(*axis)-1)>.001:
+            raise PaintError('Invalid direction.')
+        low,high=region['extent']
+        if not math.isfinite(high-low) or high-low<.00001:raise PaintError('Change direction or paint a larger area.')
+        plans.append((axis,low,high,colors))
+    if total+len(mixes)>32:raise PaintError(f'Need {len(mixes)} new mixes but only {32-total} fit. Reduce steps or remove unused colors.')
+    if any(enabled(v) for v in config.get('filament_mixed_gradient',[])):
+        raise PaintError('Use a copy without native gradient filaments. Whole-layer mixing would disable those gradients.')
+    append_mixed_filaments(config,mixes,split=False)
+    for k in {k for r in regions for k in r['ids']}:
+        config['filament_colour'][k-1]=allowed[k]['color']
+    for recipe,slot in fixed_mix_slots(config).items():
+        if all(k in allowed for k,_ in recipe):
+            config['filament_colour'][slot-1]=mix_color(config['filament_colour'],recipe)
+    return plans
+
+
+def combine(nodes):
+    if all(n==nodes[0] for n in nodes) and not nodes[0].endswith('3'):return nodes[0]
+    return ''.join(nodes)+'3'
+
+
+def stripe(abc,plan):
+    (x,y,z),lo,hi,colors=plan
+    scale=(len(colors)-1)/(hi-lo)
+    def band(t):return max(0,min(len(colors)-1,int(t+.5)))
+    def paint(a,b,c,depth):
+        if band(min(a,b,c))==band(max(a,b,c)) or depth>=5 or (max(a,b,c)-min(a,b,c))<min(.12,scale*.23):
+            return colors[band((a+b+c)/3)]
+        d,e,f=(a+b)*.5,(b+c)*.5,(a+c)*.5
+        return combine([paint(a,d,f,depth+1),paint(d,b,e,depth+1),paint(e,c,f,depth+1),paint(d,e,f,depth+1)])
+    return paint(*[(p[0]*x+p[1]*y+p[2]*z-lo)*scale for p in abc],0)
+
+
+def paint_mesh(mesh,step,count,regions,mask,plans,fade):
+    if len(mask)!=count or any(v>len(plans) for v in mask) or not any(mask):
+        raise PaintError('Select an area with the brush first.')
+    cursor=0
+    changes={}
+    for path,start,end,data,vs in mesh:
+        def rewrite(tag):
+            nonlocal cursor
+            tag=tag[0]
+            old=PAINT.search(tag)
+            def walk(abc,depth=0):
+                nonlocal cursor
+                a,b,c=abc
+                if depth>=7 or max(math.dist(a,b),math.dist(b,c),math.dist(c,a))<=step:
+                    label=mask[cursor]
+                    cursor+=1
+                    if label and fade[cursor-1]:
+                        colors=plans[label-1][3]
+                        return colors[round((fade[cursor-1]-1)*(len(colors)-1)/254)]
+                    return stripe(abc,plans[label-1]) if label else None
+                values=[walk(child,depth+1) for child in children(*abc)]
+                if not any(values):return None
+                if any(v is None for v in values) and old and old[1][-1:] not in (b'0',b'4',b'8',b'C'):
+                    raise PaintError('A brush edge crosses detailed previous paint. Clear old paint on a copy or cover that face fully.')
+                return combine([v or (old[1].decode() if old and old[1] else '0') for v in values])
+            result=walk(vertices_of(tag,vs))
+            if result is None:return tag
+            clean=PAINT.sub(b'',tag)
+            split=clean.rfind(b'/>') if clean.endswith(b'/>') else len(clean)-1
+            return clean[:split]+b' paint_color="'+result.encode()+b'"'+clean[split:]
+        painted=TRI.sub(rewrite,data)
+        changes.setdefault(path,[]).append((start,end,painted))
+    if cursor!=count:raise PaintError('Refresh the mesh.')
+    return changes
+
+
+PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
+*{box-sizing:border-box}body{margin:0;background:#191b20;color:#f4f6fa;font:13px "Segoe UI",sans-serif;--edge:#3c4049;--mint:#6ce0cb}main{max-width:1550px;margin:auto;padding:18px}header,.row{display:flex;align-items:center;gap:8px}header{margin-bottom:14px}h1{font-size:20px;letter-spacing:-.5px;margin:0 12px 0 0}header:before{content:'';width:26px;height:25px;background:linear-gradient(115deg,#55d9de 20%,#e8f277 40%,#fc9b83 60%,#bf7ff0 80%);clip-path:polygon(50% 0,100% 100%,0 100%)}button,select{font:inherit;color:inherit;background:#30343c;border:1px solid var(--edge);border-radius:7px;padding:8px;cursor:pointer;min-width:0}button:hover{border-color:var(--mint)}button:disabled{opacity:.45;cursor:default}.on{background:#184742;color:#9dfff0;border-color:#4ca99b}input{accent-color:var(--mint);min-width:0}.grow,header select{flex:1}.layout{display:grid;grid-template-columns:minmax(280px,1fr) 330px;gap:14px}.viewer,aside{border:1px solid var(--edge);border-radius:13px;overflow:hidden;background:#23262c}.viewer{position:sticky;top:10px;height:calc(100vh - 125px);min-height:400px;max-height:900px;display:flex;flex-direction:column}.tools{padding:10px;flex-wrap:wrap}.tools button{flex:1}.scene{position:relative;flex:1;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#373c49,#1c1e24)}canvas{display:block;width:100%;height:100%;position:absolute;touch-action:none;cursor:grab}#ring{display:none;border:1px solid white;box-shadow:0 0 0 1px #1118;border-radius:100%;pointer-events:none;position:absolute;transform:translate(-50%,-50%)}#tip{padding:10px 13px;color:#c3c8d1;min-height:44px}aside{padding:15px}section+section{margin-top:13px;border-top:1px solid var(--edge);padding-top:12px}h3{font-size:12px;margin:0 0 8px;color:#c9cfd8;letter-spacing:.45px}small,.muted{color:#acb5c4;line-height:1.45}#swatches{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:9px 0}.chip{display:flex;gap:7px;align-items:center;text-align:left;font-size:12px}.dot{width:24px;height:24px;flex:none;border-radius:50%;display:grid;place-items:center;border:1px solid #fff4;font-weight:700;color:white;text-shadow:0 1px 4px #000,0 0 3px black}.chip small{font-size:10px}#ramp{height:30px;border-radius:6px;margin:9px 0;background:#363943}.wide{width:100%}#apply{background:#72e2cd;color:#142b2b;font-weight:700;padding:11px;margin-top:12px}#status{margin:10px 0;color:var(--mint);overflow-wrap:anywhere}#status.err{color:#ffb09d}label{display:flex;align-items:center;gap:5px}#angle{width:125px}#radius{width:94px}#stat{position:absolute;bottom:12px;left:14px;color:#ddd;pointer-events:none}#undo{margin-left:auto}#busy{color:#ffd489}#msg{padding:7px 0;font-size:12px}#hint{margin-top:7px}#height{white-space:nowrap}#active{max-width:150px}@media(max-width:860px){main{padding:8px}.layout{gap:7px;grid-template-columns:minmax(245px,1fr) 277px}aside{padding:10px}button,select{padding:6px}.tools{gap:4px}#height{display:none}}@media(max-width:560px){.layout{display:block}.viewer{position:relative;height:420px;top:0}aside{margin-top:10px}}
+</style><main>
+<header><h1>Prism Paint</h1><select id="object" aria-label="Model"></select><small id="height"></small><button id="refresh">Refresh</button></header>
+<div id="busy"></div><div id="status" role="status"></div>
+<div class="layout"><div class="viewer">
+<div class="row tools" id="tools"><button data-t="orbit" class="on">Orbit</button><button data-t="brush">Brush</button><button data-t="fade">✦ Fade</button><button data-t="bucket">Bucket</button><button data-t="erase">Erase</button><button id="undo">Undo</button></div>
+<div id="bucketPanel" style="display:none;padding:0 11px 9px">
+<div class="row"><select class="grow" id="scope" aria-label="Bucket boundary">
+<option value="surface">Surface · angle from click</option><option value="smooth">Smooth · follow curves</option>
+<option value="part">Connected shell</option><option value="region">Painted region</option></select>
+<label><input type="checkbox" id="radial" checked>Radial fade</label></div>
+<label id="limitRow">Tolerance <input id="limit" class="grow" type="range" min="1" max="150" value="45"><span id="limitText"></span></label></div>
+<div class="scene" id="scene"><canvas id="view"></canvas><div id="ring"></div><span id="stat"></span></div>
+<div class="row tools"><button id="reset">Front</button><button id="iso">3D</button><label>Size <input type="range" id="radius" min="4" max="96" value="28"></label><span id="px"></span></div><div id="tip"></div></div>
+<aside>
+<section><div class="row"><h3 class="grow">01 &nbsp; REGION</h3><button id="add">＋ Region</button></div>
+<div class="row"><select class="grow" id="active" aria-label="Active region"></select><button id="fill">Fill model</button><button id="clear">Clear</button></div>
+<div id="hint"><small>Start with a brush or fill the whole model. Add a region for a different blend.</small></div></section>
+<section><h3>02 &nbsp; COLOR ORDER</h3><div class="row"><button id="project">Project</button><button class="grow" id="live">Read printer</button></div>
+<div id="msg"></div><div id="swatches"></div>
+<div class="row"><button id="all">All colors</button><button id="reverse">Reverse</button><label><input id="loop" type="checkbox">Loop</label></div>
+<div id="ramp"></div><small id="legend">Click a color to remove it, then click again to append.</small></section>
+<section><h3>03 &nbsp; GRADIENT</h3>
+<select class="wide" id="direction"><option value="custom">Diagonal · custom angle</option><option value="x">Left → Right · X</option><option value="z">Bottom → Top · Z</option><option value="y">Front → Back · Y</option><option value="xy">Across the bed · XY angle</option></select>
+<div id="angles" class="row"><input id="angle" type="range" min="-180" max="180" value="-25" class="grow"><span id="deg"></span></div>
+<div class="row" style="margin-top:8px"><span>Steps per pair</span><select class="grow" id="steps"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></div>
+<div id="notes" class="muted" style="margin-top:8px"></div></section>
+<button id="apply" class="wide" disabled>Create painted copy</button>
+<div class="muted" style="margin-top:9px">Approximate colors. Mixed shades alternate full layers throughout the project. Save your plate before opening the copy.</div>
+</aside></div></main><script>
+'use strict';
+const $=id=>document.getElementById(id),cv=$('view'),ctx=cv.getContext('2d'),tau=Math.PI/180;
+let project,spools=[],live=false,regions=[],active=0,tool='orbit',verts,mask,fade,undo=[],n=0,W,H,depth,hit,shade,pixels,centers,proj,origin,size;
+let yaw=-.32,pitch=.22,zoom=1,pointer=null,busy=false,frame=0,stroke,source='',dirty=false;
+const tips={bucket:'Click a surface to fill. Radial fade spreads from the click. Turn it off to use the direction. Shift-drag to orbit.',orbit:'Drag to rotate · Wheel to zoom · Right-drag to rotate in any mode.',brush:'Paint visible surfaces. The direction follows the selected axis. Shift-drag to orbit.',fade:'Drag a continuous path. Colors follow the stroke from start to finish. Shift-drag to orbit.',erase:'Remove the active region from the visible surface. Undo restores the previous stroke.'};
+function status(text='',err=false){$('status').textContent=text;$('status').className=err?'err':''}
+function send(action,extra={}){
+ if(busy)return;busy=true;status();document.querySelector('.layout').inert=true;$('object').disabled=true;$('refresh').disabled=true;$('busy').textContent=({mesh:'Preparing the 3D surface…',list:'Reading the current plate…',lanes:'Reading loaded spools…',apply:'Writing paint into a new 3MF…'})[action];
+ $('apply').disabled=true;orca.postMessage({action,object:Number($('object').value),...extra})
+}
+function encode(arr){let s='';for(let i=0;i<arr.length;i+=24576)s+=String.fromCharCode(...arr.subarray(i,i+24576));return btoa(s)}
+function unpack(str,Type){
+ let bin=atob(str),bytes=new Uint8Array(bin.length);
+ for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ return new Type(bytes.buffer)
+}
+let topology,graph;
+function buildGraph(){
+ const count=topology.length/4,first=new Uint32Array(count+1),adj=new Int32Array(3*count).fill(-1),normal=new Float32Array(3*count),edges=new Map();
+ let base=1;
+ for(let i=0;i<topology.length;i++)base=Math.max(base,topology[i]+1);
+ for(let f=0;f<count;f++){
+   const t=4*f,j=first[f]*9;
+   first[f+1]=first[f]+topology[t+3];
+   const x=verts[j+3]-verts[j],y=verts[j+4]-verts[j+1],z=verts[j+5]-verts[j+2],
+         a=verts[j+6]-verts[j],b=verts[j+7]-verts[j+1],c=verts[j+8]-verts[j+2],
+         nx=y*c-z*b,ny=z*a-x*c,nz=x*b-y*a,len=Math.hypot(nx,ny,nz)||1;
+   normal[3*f]=nx/len;normal[3*f+1]=ny/len;normal[3*f+2]=nz/len;
+   for(let k=0;k<3;k++){
+     let u=topology[t+k],v=topology[t+(k+1)%3],key=Math.min(u,v)*base+Math.max(u,v),other=edges.get(key);
+     if(other===undefined)edges.set(key,3*f+k);
+     else {adj[3*f+k]=Math.floor(other/3);adj[other]=f;edges.delete(key)}
+   }
+ }
+ return {first,adj,normal,count}
+}
+function bucket(x,y){
+ const id=hit[Math.floor(y)*W+Math.floor(x)];if(id==null||id<0)return status('Click a surface on the model.',true);
+ let mode=$('scope').value,radial=$('radial').checked,old=mask[id],targets=[];
+ if(mode==='region'){
+   if(!old)return status('Click an already painted region, or choose Surface.',true);
+   for(let i=0;i<n;i++)if(mask[i]===old)targets.push(i);
+ }else{
+   if(!graph)graph=buildGraph();
+   const {first,adj,normal,count}=graph;
+   let seed=0;while(first[seed+1]<=id)seed++;
+   let seen=new Uint8Array(count),stack=[seed],limit=Math.cos(+$('limit').value*tau);
+   seen[seed]=1;
+   while(stack.length){
+     let f=stack.pop(),added=false;
+     for(let i=first[f];i<first[f+1];i++)if(mask[i]===old){targets.push(i);added=true}
+     if(!added)continue;
+     for(let e=0;e<3;e++){
+       let next=adj[3*f+e];if(next<0||seen[next])continue;
+       let a=3*(mode==='smooth'?f:seed),b=next*3;
+       if(mode!=='part'&&normal[a]*normal[b]+normal[a+1]*normal[b+1]+normal[a+2]*normal[b+2]<limit-1e-6)continue;
+       seen[next]=1;stack.push(next)
+     }
+   }
+ }
+ save();
+ const dist=i=>Math.hypot(centers[3*i]-centers[3*id],centers[3*i+1]-centers[3*id+1],centers[3*i+2]-centers[3*id+2]);
+ let far=.000001;if(radial)for(let i of targets)far=Math.max(far,dist(i));
+ for(let i of targets){mask[i]=active+1;fade[i]=radial?1+Math.round(254*dist(i)/far):0}
+ status((radial?'Radial':'Directional')+' fill · Region '+(active+1)+' · Undo to adjust the boundary.');
+ draw()
+}
+function bucketControls(){
+ $('bucketPanel').style.display=tool==='bucket'?'block':'none';
+ $('limitRow').style.display=['surface','smooth'].includes($('scope').value)?'flex':'none';
+ $('limitText').textContent=$('limit').value+'°'
+}
+$('scope').onchange=bucketControls;$('limit').oninput=bucketControls;
+
+function loadMesh(blob){
+ let bin=atob(blob),bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ verts=new Float32Array(bytes.buffer);n=verts.length/9;mask=new Uint8Array(n);fade=new Uint8Array(n);undo=[];dirty=false;
+ centers=new Float32Array(n*3);proj=new Float32Array(verts.length);
+ let lo=[Infinity,Infinity,Infinity],hi=lo.map(x=>-x);
+ for(let i=0;i<verts.length;i++){let j=i%3;lo[j]=Math.min(lo[j],verts[i]);hi[j]=Math.max(hi[j],verts[i])}
+ origin=lo.map((v,i)=>(v+hi[i])/2);size=Math.max(...hi.map((v,i)=>v-lo[i]));
+ for(let i=0;i<n;i++)for(let j=0;j<3;j++)centers[3*i+j]=(verts[9*i+j]+verts[9*i+3+j]+verts[9*i+6+j])/3;
+ regions=[];zoom=1;addRegion();resize()
+}
+function resize(){
+ if(!n)return;
+ let r=cv.getBoundingClientRect(),k=Math.min(1,1050/Math.max(r.width,r.height));W=cv.width=Math.max(2,Math.round(k*r.width));H=cv.height=Math.max(2,Math.round(k*r.height));
+ hit=new Int32Array(W*H);shade=new Float32Array(n);depth=new Float32Array(hit.length);pixels=ctx.createImageData(W,H);render()
+}
+function render(){
+ if(!n||!hit)return;
+ let a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch),k=.76*zoom*Math.min(W,H)/size;
+ for(let i=0;i<verts.length;i+=3){
+ let x=verts[i]-origin[0],y=verts[i+1]-origin[1],z=verts[i+2]-origin[2],v=b*x+a*y;
+ proj[i]=W/2+k*(a*x-b*y);proj[i+1]=H/2-k*(c*z+d*v);proj[i+2]=k*(d*z-c*v)}
+ hit.fill(-1);depth.fill(-Infinity);
+ for(let t=0,i=0;t<n;t++,i+=9){
+ let x=proj[i],y=proj[i+1],z=proj[i+2],u=proj[i+3]-x,v=proj[i+4]-y,w=proj[i+5]-z,l=proj[i+6]-x,m=proj[i+7]-y,o=proj[i+8]-z;
+ let det=u*m-v*l;if(Math.abs(det)<1e-7)continue;
+ let nx=v*o-w*m,ny=w*l-u*o;
+ shade[t]=.56+.44*Math.max(0,Math.sign(det)*(-nx*.3-ny*.55+det*.78)/Math.sqrt(nx*nx+ny*ny+det*det));
+ let x0=Math.max(0,Math.ceil(x+Math.min(0,u,l))),x1=Math.min(W-1,x+Math.max(0,u,l)),y0=Math.max(0,Math.ceil(y+Math.min(0,v,m))),y1=Math.min(H-1,y+Math.max(0,v,m));
+ for(let j=y0;j<=y1;j++)for(let h=x0;h<=x1;h++){
+ let p=((h-x)*m-(j-y)*l)/det,q=((j-y)*u-(h-x)*v)/det;if(p<-.00001||q<-.00001||p+q>1.00001)continue;
+ let z0=z+w*p+o*q,idx=j*W+h;if(z0>depth[idx]){hit[idx]=t;depth[idx]=z0}
+ }}
+ draw()
+}
+function axis(r){
+ let a=r.angle*tau;return r.direction==='x'?[1,0,0]:r.direction==='z'?[0,0,1]:r.direction==='y'?[0,1,0]:r.direction==='xy'?[Math.cos(a),Math.sin(a),0]:[Math.cos(a),0,Math.sin(a)]
+}
+function bands(r){
+ let colors=r.ids.map(id=>spools.find(f=>f.id===id)?.color||'#888888').map(hex=>[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)));
+ if(!colors.length)return [[147,151,166]];
+ if(r.loop)colors.push(colors[0]);
+ let ramp=[colors[0]];
+ for(let j=1;j<colors.length;j++)for(let k=1;k<=r.steps;k++)ramp.push(colors[j].map((v,i)=>Math.round((colors[j-1][i]*(r.steps-k)+v*k)/r.steps)));
+ return ramp
+}
+function draw(){
+ if(!n||!pixels||!regions.length)return;
+ const data=pixels.data;let used=0;
+ for(let r of regions){r.axis=axis(r);r.extent=[Infinity,-Infinity];r.colors=bands(r);r.count=0}
+ for(let i=0;i<n;i++)if(mask[i]){
+ let r=regions[mask[i]-1];r.count++;used++;if(fade[i])continue;
+ let [x,y,z]=r.axis;
+ for(let j=9*i;j<9*i+9;j+=3){let f=verts[j]*x+verts[j+1]*y+verts[j+2]*z;r.extent[0]=Math.min(f,r.extent[0]);r.extent[1]=Math.max(f,r.extent[1])}
+ }
+ for(let r of regions)if(r.extent[1]-r.extent[0]<.00001)r.extent=[0,1];
+ const neutral=[177,184,196];
+ for(let i=0;i<hit.length;i++){
+ let t=hit[i],j=i*4;if(t<0){data[j+3]=0;continue}
+ let rgb=neutral;
+ if(mask[t]){
+ let r=regions[mask[t]-1],a=r.axis,p=t*3;
+ let ratio=fade[t]?(fade[t]-1)/254:(centers[p]*a[0]+centers[p+1]*a[1]+centers[p+2]*a[2]-r.extent[0])/(r.extent[1]-r.extent[0]);
+ rgb=r.colors[Math.min(r.colors.length-1,Math.max(0,Math.round(ratio*(r.colors.length-1))))]}
+ data[j]=rgb[0]*shade[t];data[j+1]=rgb[1]*shade[t];data[j+2]=rgb[2]*shade[t];data[j+3]=255
+ }
+ ctx.putImageData(pixels,0,0);$('stat').textContent=used?'Painted regions · '+regions.filter(r=>r.count).length+'    /    Gray areas unchanged':'Unpainted · Gray areas unchanged';
+ $('undo').disabled=!undo.length;
+ $('apply').disabled=busy||!used||regions.some(r=>r.count&&r.ids.length<2)
+}
+function queue(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}
+function save(){undo.push([mask.slice(),fade.slice()]);if(undo.length>14)undo.shift();dirty=true}
+function selectTool(t){
+ tool=t;bucketControls();$('tip').textContent=tips[t];cv.style.cursor=t==='orbit'?'grab':'crosshair';
+ for(let button of $('tools').querySelectorAll('[data-t]'))button.classList.toggle('on',button.dataset.t===t);
+ $('ring').style.display='none'
+}
+function addRegion(){
+ if(regions.length>=12)return status('Up to 12 regions per model.',true);
+ const r=regions[active];
+ regions.push(r?{...r,ids:[...r.ids]}:{ids:spools.slice(0,4).map(f=>f.id),loop:false,direction:'custom',angle:-25,steps:4});
+ active=regions.length-1;
+ $('active').replaceChildren(...regions.map((r,i)=>new Option('Region '+(i+1),i)));$('active').value=active;
+ if(active)selectTool('brush');controls()
+}
+function controls(){
+ let r=regions[active];if(!r)return;
+ $('active').value=active;$('direction').value=r.direction;$('angle').value=r.angle;$('deg').textContent=r.angle+'°';$('angles').style.display=['xy','custom'].includes(r.direction)?'flex':'none';$('steps').value=r.steps;$('loop').checked=r.loop;
+ $('swatches').replaceChildren();
+ for(let f of spools){
+ let btn=document.createElement('button'),i=r.ids.indexOf(f.id);btn.className='chip'+(i>=0?' on':'');btn.title=f.name;
+ let dot=document.createElement('span');dot.className='dot';dot.style.background=f.color;dot.textContent=i>=0?i+1:'';
+ let txt=document.createElement('div');txt.textContent=(live?'T'+f.tool+' · ':'')+'Slot '+f.id+' '+f.material;
+ let hex=document.createElement('small');hex.textContent=f.color;txt.append(document.createElement('br'),hex);
+ btn.append(dot,txt);btn.onclick=()=>{if(i>=0)r.ids.splice(i,1);else if(r.ids.length<4)r.ids.push(f.id);else return status('Select up to four colors.',true);controls()};$('swatches').append(btn)}
+ const b=bands(r);$('ramp').style.background=b.length<2?'#474958':'linear-gradient(90deg,'+b.map((c,i)=>'rgb('+c.join(',')+') '+(100*i/b.length)+'% '+(100*(i+1)/b.length)+'%').join(',')+')';
+ $('notes').textContent=b.length+' bands · '+project.free+' free slots. Fade follows your stroke instead of the axis.';
+ $('msg').textContent=source;$('live').classList.toggle('on',live);$('project').classList.toggle('on',!live);draw()
+}
+function changeSource(fromPrinter,items){
+ live=fromPrinter;spools=items;source=live?'AFC colors will update selected project slots. Verify T numbers before printing.':'Physical project slots · Not verified on printer.';
+ for(let r of regions){r.ids=r.ids.filter(id=>items.some(f=>f.id===id));if(r.ids.length<2)r.ids=items.slice(0,4).map(f=>f.id)}
+ controls()
+}
+function coords(e){let b=cv.getBoundingClientRect();return [(e.clientX-b.left)*W/b.width,(e.clientY-b.top)*H/b.height]}
+function dab(x,y){
+ let rad=Number($('radius').value)*W/cv.clientWidth;
+ for(let j=Math.max(0,Math.floor(y-rad));j<=Math.min(H-1,y+rad);j++)for(let i=Math.max(0,Math.floor(x-rad));i<=Math.min(W-1,x+rad);i++){
+ let id=hit[j*W+i],d=(x-i)**2+(y-j)**2;if(id<0||d>rad*rad)continue;
+ if(tool==='erase'){if(mask[id]===active+1){mask[id]=0;fade[id]=0}continue}
+ mask[id]=active+1;fade[id]=0;
+ if(tool==='fade'&&d<stroke.best[id]){stroke.best[id]=d;stroke.at.set(id,stroke.length)}
+ }}
+function trace(x,y){
+ let dx=x-pointer.x,dy=y-pointer.y,len=Math.hypot(dx,dy),steps=Math.max(1,Math.ceil(len/Math.max(1,Number($('radius').value)/5)));
+ for(let i=1;i<=steps;i++){stroke.length+=len/steps;dab(pointer.x+dx*i/steps,pointer.y+dy*i/steps)}
+ if(tool==='fade')for(let [id,d] of stroke.at)fade[id]=1+Math.round(254*d/Math.max(.01,stroke.length));
+ queue()
+}
+cv.oncontextmenu=e=>e.preventDefault();
+cv.onpointerdown=e=>{
+ if(!n||busy||pointer)return;status();cv.setPointerCapture(e.pointerId);
+ let [x,y]=coords(e);pointer={x,y,orbit:tool==='orbit'||e.shiftKey||e.button!==0};
+ if(!pointer.orbit&&tool==='bucket'){pointer=null;bucket(x,y);return}
+ if(!pointer.orbit){save();stroke={length:0,at:new Map(),best:new Float32Array(n).fill(Infinity)};trace(x,y)}
+};
+cv.onpointermove=e=>{
+ let [x,y]=coords(e);
+ if(tool!=='orbit'&&tool!=='bucket'&&!e.shiftKey){let s=$('ring').style;s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'}
+ if(!pointer)return;
+ if(pointer.orbit){yaw+=(x-pointer.x)*.009;pitch=Math.min(1.57,Math.max(-1.57,pitch+(y-pointer.y)*.009));render()}
+ else trace(x,y);
+ pointer.x=x;pointer.y=y
+};
+cv.onpointerleave=()=>$('ring').style.display='none';
+cv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>{pointer=null;stroke=null;queue()};
+cv.onwheel=e=>{e.preventDefault();zoom=Math.min(6,Math.max(.4,zoom*Math.exp(-e.deltaY*.001)));render()};
+$('tools').onclick=e=>{if(e.target.dataset.t)selectTool(e.target.dataset.t)};
+$('radius').oninput=()=>$('px').textContent=$('radius').value+' px';$('radius').oninput();
+$('undo').onclick=()=>{if(undo.length){[mask,fade]=undo.pop();draw()}};
+$('fill').onclick=()=>{save();mask.fill(active+1);fade.fill(0);draw()};
+$('clear').onclick=()=>{save();for(let i=0;i<n;i++)if(mask[i]===active+1){mask[i]=0;fade[i]=0}draw()};
+$('add').onclick=addRegion;$('active').onchange=()=>{active=+$('active').value;controls()};
+$('reverse').onclick=()=>{regions[active].ids.reverse();controls()};
+$('all').onclick=()=>{regions[active].ids=spools.slice(0,4).map(f=>f.id);controls()};
+for(let key of ['angle','direction','loop','steps'])$(key).oninput=()=>{regions[active][key]=key==='loop'?$(key).checked:key==='direction'?$(key).value:Number($(key).value);controls()};
+$('iso').onclick=()=>{yaw=-.55;pitch=.45;zoom=1;render()};
+$('reset').onclick=()=>{yaw=pitch=0;zoom=1;render()};
+$('project').onclick=()=>changeSource(false,project.spools);
+$('live').onclick=()=>send('lanes');
+$('apply').onclick=()=>{
+ draw();let used=regions.filter(r=>r.count),map=[0,...regions.map(r=>used.indexOf(r)+1)];
+ send('apply',{live,regions:used.map(({ids,axis,extent,loop,steps})=>({ids,axis,extent,loop,steps})),mask:encode(mask.map(x=>map[x])),fade:encode(fade)})
+};
+let current;
+function discard(){return !dirty||confirm('Discard current brush strokes and reload the model?')}
+$('refresh').onclick=()=>{if(discard())send('list')};
+$('object').onchange=()=>{if(!discard()){$('object').value=current;return}send('mesh')};
+function receive(m){
+ busy=false;$('busy').textContent='';$('refresh').disabled=false;$('object').disabled=false;document.querySelector('.layout').inert=!n;
+ if(m.error){clearInterval(retry);status(m.error,true);if(current&&n)$('object').value=current;draw();return}
+ if(m.project){clearInterval(retry);
+ project=m.project;regions=[];active=0;n=0;dirty=false;changeSource(false,project.spools);
+ $('height').textContent=project.height+' mm';$('object').replaceChildren(...project.objects.map(o=>new Option(o.name,o.id)));send('mesh');return}
+ if(m.mesh){document.querySelector('.layout').inert=false;graph=null;topology=unpack(m.topology,Uint32Array);current=$('object').value;loadMesh(m.mesh);selectTool('orbit')}
+ if(m.live){changeSource(true,m.live);if(m.live.length<m.detected)status('Only '+m.live.length+' of '+m.detected+' spools matched. Check presets in Prepare.',true)}
+ if(m.ok){dirty=false;status(m.ok)}
+ draw()
+}
+new ResizeObserver(resize).observe($('scene'));
+let tries=0;
+document.querySelector('.layout').inert=true;
+const retry=setInterval(()=>{if(project)clearInterval(retry);else if(++tries>20){clearInterval(retry);receive({error:'Orca did not respond. Refresh the plate.'})}else if(window.orca)orca.postMessage({action:'list'})},1000);
+function connect(){if(window.orca){orca.onMessage(receive);send('list')}else if(++tries<80)setTimeout(connect,150);else status('Reload Prism Paint in OrcaSlicer.',true)}
+connect();
+</script></html>
+'''
+def snapshot(z,project,oid):
+    cfg,model,fs,objs=project
+    mesh=list(parts(z,project,oid))
+    stamp=hashlib.sha256()
+    for path,_,_,data,_ in mesh:stamp.update(data)
+    stamp.update(ET.tostring(model.find(CORE+'build')))
+    stamp.update(str(fs).encode())
+    return mesh,stamp.hexdigest()
+
+
+class Studio:
+    def __init__(self,storage):
+        self.storage=Path(storage)
+        self.storage.mkdir(exist_ok=True,parents=True)
+        self.loaded=None
+        self.cache=None
+
+    def handle(self,msg):
+        try:
+            action=msg['action']
+            if action=='lanes':
+                path=self.storage/'printer.txt'
+                if not path.exists():raise PaintError("Optional AFC setup: place your Moonraker base URL in printer.txt inside "+str(self.storage)+". Project mode works offline.")
+                lanes=loaded_spools(path.read_text(encoding='utf-8-sig').strip())
+                found=match_lanes(self.fs,lanes)
+                if len(found)<2:raise PaintError("Match at least two filament presets in Prepare to the loaded materials first.")
+                self.loaded=found
+                return {'live':found,'detected':len(lanes)}
+            plater=orca.host.plater()
+            if not plater.model().objects():raise PaintError("Add an object and at least two filaments in Prepare, then refresh.")
+            with tempfile.TemporaryDirectory(dir=self.storage,ignore_cleanup_errors=True) as tmp:
+                path=Path(tmp)/'source.3mf'
+                plater.export_3mf_copy(str(path))
+                with ZipFile(path) as z:
+                    project=read_project(z)
+                    cfg,_,fs,objs=project
+                    if action=='list':
+                        self.fs=fs
+                        self.loaded=None
+                        return {'project':{'spools':fs,'objects':[{'id':o['id'],'name':o['name']} for o in objs],
+                                           'height':cfg.get('layer_height','?'),'free':32-len(cfg['filament_colour'])}}
+                    oid=msg['object']
+                    if fs!=self.fs:raise PaintError("The filament list changed. Refresh first.")
+                    mesh,stamp=snapshot(z,project,oid)
+                    if action=='mesh':
+                        blob,step,count,topology=preview(mesh)
+                        self.cache=(oid,stamp,step,count)
+                        return {'mesh':blob,'count':count,'topology':topology}
+                    if action!='apply':return {}
+                    old_id,old_stamp,step,count=self.cache
+                    if oid!=old_id or stamp!=old_stamp:raise PaintError("The model changed in Prepare. Refresh before painting.")
+                    if msg.get('live'):
+                        if not self.loaded:raise PaintError("Read the printer again.")
+                        source=self.loaded
+                    else:source=fs
+                    regions=msg['regions']
+                    if not 1<=len(regions)<=12:raise PaintError("Choose at least one area.")
+                    plans=ramp(cfg,{f['id']:f for f in source},regions)
+                    fade=base64.b64decode(msg['fade'],validate=True) if msg.get('fade') else bytes(count)
+                    if len(fade)!=count:raise PaintError('Refresh and redraw the stroke.')
+                    edits=paint_mesh(mesh,step,count,regions,base64.b64decode(msg['mask'],validate=True),plans,fade)
+                    changes={PROJECT:json.dumps(cfg,ensure_ascii=False,indent=2).encode()}
+                    for path,patches in edits.items():
+                        raw=z.read(path)
+                        for start,end,b in sorted(patches,reverse=True):raw=raw[:start]+b+raw[end:]
+                        changes[path]=raw
+                    name=Path(plater.project_path() or 'Model').stem or 'Model'
+                    result=write_copy(z,self.storage/(name+'.3mf'),changes,'prism')
+            return {'ok':'Saved. Open as project in OrcaSlicer and verify tool mapping in Preview. File: '+str(result)}
+        except Exception as e:
+            return {'error':str(e) or 'Could not read this model. Refresh and try again.'}
+
+
+try:
+    import orca
+except ImportError:
+    orca=None
+
+if orca is not None:
+    class PrismPage(orca.pages.PagesPluginCapabilityBase):
+        def get_name(self):return 'Prism Paint'
+        def on_load(self):self.studio=Studio(orca.host.plugin.storage())
+        def get_ui(self):return PAGE
+        def on_message(self,message):self.post_message(self.studio.handle(message))
+
+    @orca.plugin
+    class PrismPaint(orca.base):
+        def register_capabilities(self):orca.register_capability(PrismPage)

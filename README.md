@@ -1,0 +1,33 @@
+# Prism Paint for OrcaSlicer
+
+Paint a gradient along a curved brush stroke or fill a surface with a blend that spreads from the point you click. Choose two to four physical filaments of the same material. Prism Paint saves the result as an editable 3MF copy with native surface paint.
+
+![A curved Fade stroke on a sphere](Prism-Fade.png)
+
+## Getting started
+
+1. Download [prism_paint_any.py](https://github.com/tazhis/prism-paint/raw/refs/heads/main/prism_paint_any.py). In OrcaSlicer 2.5.3 or later, open **File → Plugins** and install the local Python file. Enable the plugin and restart OrcaSlicer if needed.
+2. Save the original plate. In Prepare, add a printable object and at least two physical filament presets. Open **Prism Paint** and choose the model.
+3. Select colors in order. Drag with **Fade** to follow a stroke, choose **Brush** for directional shading or **Fill model** for a full gradient. Shift-drag rotates the view. The mouse wheel zooms.
+4. Use **Bucket** for an angular patch, a curved surface, a connected shell or an existing painted region. Adjust tolerance and toggle radial fade. Use **+ Region** for a different color sequence.
+5. Choose **Create painted copy**. Open the displayed file as a project, then slice and check the preview, tool assignments and purge requirements before printing.
+
+![Radial bucket fill](Prism-Bucket.png)
+
+## Color and compatibility
+
+The preview approximates color. Mixed slots alternate physical filaments on whole layers. This affects all mixed colors in the copy. Opacity, orientation and layer height affect the print. More steps use more slots and can increase tool changes. Reduce steps if the project reaches 32 slots.
+
+The editor supports up to 12 regions and 650,000 preview triangles. Separate shared instances before painting. Detailed existing paint intersecting a brush boundary and projects with native gradient slots may need a clean working copy. Gray indicates areas outside your new selection.
+
+Tested with the OrcaSlicer 2.5.3 Windows slicer and the Creator 5 profile. The UI was exercised in a browser test harness. Four-tool slicing passed for directional, curved and radial samples. Physical print quality and other operating systems remain unverified.
+
+## Optional printer colors
+
+Project mode works offline. **Read printer** is optional for Moonraker with AFC. Click it to locate the plugin storage folder. To opt in, put the base URL of your own trusted local Moonraker server in a file named `printer.txt` there. Do not include credentials. Allow network access to that server only if you want this feature and the host supports it.
+
+On request the plugin reads the object list and AFC lane status. It does not send models, print jobs or temperature commands. Verify the tool assignments. Reading colors does not load material presets or change the physical printer.
+
+## Credits and feedback
+
+Published by [tazhis](https://github.com/tazhis). The 3MF and mixed-filament helpers were adapted from Four Color Gradient. Prism Paint is an independent community plugin. Report issues with your OrcaSlicer version, operating system, steps and a small non-sensitive test case. Remove private printer and project data before sharing.
