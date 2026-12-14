@@ -5,8 +5,8 @@
 # [tool.orcaslicer.plugin]
 # name = "Prism Paint"
 # author = "tazhis"
-# description = "Paint directional color blends on the whole model or on brushed regions."
-# version = "1.0.0"
+# description = "Paint gradients on Prism Groups face groups, brush strokes or whole models."
+# version = "1.1.0"
 # ///
 
 import json
@@ -406,12 +406,12 @@ def preview(mesh):
                     for p in abc:buf.extend(p)
                 topology.extend(offset+int(k) for _,k in sorted(IDX.findall(tag[0])))
                 topology.append((len(buf)-before)//9)
-                if len(buf)>9*650000:break
+                if len(buf)>9*1000000:break
             offset+=len(vs)
-            if len(buf)>9*650000:break
-        if len(buf)<=9*650000:break
+            if len(buf)>9*1000000:break
+        if len(buf)<=9*1000000:break
         step*=1.7
-        if attempt==8:raise PaintError('Simplify this model to fewer than 650,000 triangles in Prepare.')
+        if attempt==8:raise PaintError('Simplify this model to fewer than 1,000,000 triangles in Prepare.')
     if not buf:raise PaintError('No triangles found.')
     return base64.b64encode(buf.tobytes()).decode(),step,len(buf)//9,base64.b64encode(topology.tobytes()).decode()
 
@@ -523,8 +523,13 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 <header><h1>Prism Paint</h1><select id="object" aria-label="Model"></select><small id="height"></small><button id="refresh">Refresh</button></header>
 <div id="busy"></div><div id="status" role="status"></div>
 <div class="layout"><div class="viewer">
-<div class="row tools" id="tools"><button data-t="orbit" class="on">Orbit</button><button data-t="brush">Brush</button><button data-t="fade">✦ Fade</button><button data-t="bucket">Bucket</button><button data-t="erase">Erase</button><button id="undo">Undo</button></div>
-<div id="bucketPanel" style="display:none;padding:0 11px 9px">
+<div class="row tools" id="tools"><button data-t="orbit" class="on">Orbit</button><button data-t="brush">Brush</button><button data-t="fade">✦ Fade</button><button data-t="bucket">Bucket</button><button data-t="groups" style="white-space:nowrap">Face Groups</button><button data-t="erase">Erase</button><button id="undo">Undo</button></div>
+<div id="groupPanel" style="display:none;padding:0 12px 10px">
+ <div class="row" style="flex-wrap:wrap"><button id="groupReload">Reload groups</button><button id="groupBrowse">Import groups…</button>
+ <input type="file" id="groupFile" accept=".3mf,.groups,.draft" hidden>
+ <label><input type="checkbox" id="groupGuides" checked>Show groups</label><label><input type="checkbox" id="groupClear">Erase from region</label></div>
+ <small id="groupInfo" style="display:block;margin-top:6px"></small></div>
+<div id="bucketPanel"  style="display:none;padding:0 11px 9px">
 <div class="row"><select class="grow" id="scope" aria-label="Bucket boundary">
 <option value="surface">Surface · angle from click</option><option value="smooth">Smooth · follow curves</option>
 <option value="part">Connected shell</option><option value="region">Painted region</option></select>
@@ -552,10 +557,10 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 const $=id=>document.getElementById(id),cv=$('view'),ctx=cv.getContext('2d'),tau=Math.PI/180;
 let project,spools=[],live=false,regions=[],active=0,tool='orbit',verts,mask,fade,undo=[],n=0,W,H,depth,hit,shade,pixels,centers,proj,origin,size;
 let yaw=-.32,pitch=.22,zoom=1,pointer=null,busy=false,frame=0,stroke,source='',dirty=false;
-const tips={bucket:'Click a surface to fill. Radial fade spreads from the click. Turn it off to use the direction. Shift-drag to orbit.',orbit:'Drag to rotate · Wheel to zoom · Right-drag to rotate in any mode.',brush:'Paint visible surfaces. The direction follows the selected axis. Shift-drag to orbit.',fade:'Drag a continuous path. Colors follow the stroke from start to finish. Shift-drag to orbit.',erase:'Remove the active region from the visible surface. Undo restores the previous stroke.'};
+const tips={groups:'Click a group to apply the active gradient. Shift-drag to rotate. Guide colors are not exported.',bucket:'Click a surface to fill. Radial fade spreads from the click. Turn it off to use the direction. Shift-drag to orbit.',orbit:'Drag to rotate · Wheel to zoom · Right-drag to rotate in any mode.',brush:'Paint visible surfaces. The direction follows the selected axis. Shift-drag to orbit.',fade:'Drag a continuous path. Colors follow the stroke from start to finish. Shift-drag to orbit.',erase:'Remove the active region from the visible surface. Undo restores the previous stroke.'};
 function status(text='',err=false){$('status').textContent=text;$('status').className=err?'err':''}
 function send(action,extra={}){
- if(busy)return;busy=true;status();document.querySelector('.layout').inert=true;$('object').disabled=true;$('refresh').disabled=true;$('busy').textContent=({mesh:'Preparing the 3D surface…',list:'Reading the current plate…',lanes:'Reading loaded spools…',apply:'Writing paint into a new 3MF…'})[action];
+ if(busy)return;busy=true;status();document.querySelector('.layout').inert=true;$('object').disabled=true;$('refresh').disabled=true;$('busy').textContent=({mesh:'Preparing the 3D surface…',list:'Reading the current plate…',lanes:'Reading loaded spools…',groups:'Reading Prism Groups…',importGroups:'Checking group data…',apply:'Writing paint into a new 3MF…'})[action];
  $('apply').disabled=true;orca.postMessage({action,object:Number($('object').value),...extra})
 }
 function encode(arr){let s='';for(let i=0;i<arr.length;i+=24576)s+=String.fromCharCode(...arr.subarray(i,i+24576));return btoa(s)}
@@ -584,6 +589,52 @@ function buildGraph(){
  }
  return {first,adj,normal,count}
 }
+let groupFaces=null,groupLocks=new Set(),groupSource='',groupTotal=0;
+const guideColors=[[102,193,188],[234,168,120],[165,155,242],[225,128,151],[130,184,227],[193,215,144],[213,167,217]];
+function setGroups(m){
+ groupFaces=null;groupLocks=new Set(m.groupLocks||[]);groupSource=m.groupSource||'';groupTotal=0;
+ if(m.groupData){
+  const native=unpack(m.groupData,Uint32Array);
+  if(native.length*4!==topology.length)throw Error('Groups do not match the original triangles.');
+  const mapped=new Uint32Array(n);let start=0;
+  for(let f=0;f<native.length;f++){
+   const end=start+topology[4*f+3];mapped.fill(native[f],start,end);start=end
+  }
+  if(start!==n)throw Error('Invalid preview mapping.');
+  groupFaces=mapped;groupTotal=new Set(native).size
+ }
+ $('groupInfo').textContent=groupFaces?groupSource+' · '+groupTotal.toLocaleString()+' groups · '+groupLocks.size+' locked':'No matching groups. Save groups in Prism Groups 0.4.1+, then reload or import its 3MF.';
+ $('groupGuides').checked=true;
+ $('groupClear').checked=false;
+ $('groupPanel').style.display=tool==='groups'?'block':'none'
+}
+function paintGroup(x,y){
+ if(!groupFaces)return status('Use Reload groups or import a Prism Groups 3MF first.',true);
+ const t=hit[Math.floor(y)*W+Math.floor(x)];
+ if(t==null||t<0)return status('Click a group on the model.',true);
+ const id=groupFaces[t],erase=$('groupClear').checked;
+ if(groupLocks.has(id))return status('Group '+id+' is locked. Unlock it in Prism Groups, save and reload.',true);
+ let changed=0;
+ for(let i=0;i<n;i++)if(groupFaces[i]===id&&(!erase||mask[i]===active+1)){
+  if(!changed)save();
+  mask[i]=erase?0:active+1;fade[i]=0;changed++
+ }
+ status('Group '+id+(erase?' removed from region ':' → region ')+(active+1));
+ draw()
+}
+$('groupGuides').onchange=draw;
+$('groupReload').onclick=()=>send('groups');
+$('groupBrowse').onclick=()=>$('groupFile').click();
+$('groupFile').onchange=async e=>{
+ const f=e.target.files[0];e.target.value='';if(!f)return;
+ if(f.size>64*1024*1024)return status('For files over 64 MB open the 3MF as a project or import the .groups file.',true);
+ const model=verts;
+ try{
+  const data=encode(new Uint8Array(await f.arrayBuffer()));
+  if(model===verts&&!busy)send('importGroups',{filename:f.name,data})
+ }catch(err){status('Could not read the selected file.',true)}
+};
+
 function bucket(x,y){
  const id=hit[Math.floor(y)*W+Math.floor(x)];if(id==null||id<0)return status('Click a surface on the model.',true);
  let mode=$('scope').value,radial=$('radial').checked,old=mask[id],targets=[];
@@ -677,24 +728,26 @@ function draw(){
  for(let j=9*i;j<9*i+9;j+=3){let f=verts[j]*x+verts[j+1]*y+verts[j+2]*z;r.extent[0]=Math.min(f,r.extent[0]);r.extent[1]=Math.max(f,r.extent[1])}
  }
  for(let r of regions)if(r.extent[1]-r.extent[0]<.00001)r.extent=[0,1];
- const neutral=[177,184,196];
+ const neutral=[177,184,196],guides=tool==='groups'&&groupFaces&&$('groupGuides').checked;
  for(let i=0;i<hit.length;i++){
  let t=hit[i],j=i*4;if(t<0){data[j+3]=0;continue}
- let rgb=neutral;
+ let rgb=guides?(groupLocks.has(groupFaces[t])?[99,103,116]:guideColors[groupFaces[t]%guideColors.length]):neutral;
  if(mask[t]){
  let r=regions[mask[t]-1],a=r.axis,p=t*3;
  let ratio=fade[t]?(fade[t]-1)/254:(centers[p]*a[0]+centers[p+1]*a[1]+centers[p+2]*a[2]-r.extent[0])/(r.extent[1]-r.extent[0]);
  rgb=r.colors[Math.min(r.colors.length-1,Math.max(0,Math.round(ratio*(r.colors.length-1))))]}
+ if(guides&&((i>=W&&hit[i-W]>=0&&groupFaces[hit[i-W]]!==groupFaces[t])||(i%W&&hit[i-1]>=0&&groupFaces[hit[i-1]]!==groupFaces[t])))rgb=[42,49,64];
  data[j]=rgb[0]*shade[t];data[j+1]=rgb[1]*shade[t];data[j+2]=rgb[2]*shade[t];data[j+3]=255
  }
  ctx.putImageData(pixels,0,0);$('stat').textContent=used?'Painted regions · '+regions.filter(r=>r.count).length+'    /    Gray areas unchanged':'Unpainted · Gray areas unchanged';
+ if(guides)$('stat').textContent=groupTotal+' face groups · Guides only on unpainted faces';
  $('undo').disabled=!undo.length;
  $('apply').disabled=busy||!used||regions.some(r=>r.count&&r.ids.length<2)
 }
 function queue(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}
 function save(){undo.push([mask.slice(),fade.slice()]);if(undo.length>14)undo.shift();dirty=true}
 function selectTool(t){
- tool=t;bucketControls();$('tip').textContent=tips[t];cv.style.cursor=t==='orbit'?'grab':'crosshair';
+ tool=t;bucketControls();$('groupPanel').style.display=t==='groups'?'block':'none';queue();$('tip').textContent=tips[t];cv.style.cursor=t==='orbit'?'grab':'crosshair';
  for(let button of $('tools').querySelectorAll('[data-t]'))button.classList.toggle('on',button.dataset.t===t);
  $('ring').style.display='none'
 }
@@ -704,7 +757,7 @@ function addRegion(){
  regions.push(r?{...r,ids:[...r.ids]}:{ids:spools.slice(0,4).map(f=>f.id),loop:false,direction:'custom',angle:-25,steps:4});
  active=regions.length-1;
  $('active').replaceChildren(...regions.map((r,i)=>new Option('Region '+(i+1),i)));$('active').value=active;
- if(active)selectTool('brush');controls()
+ if(active&&tool!=='groups')selectTool('brush');controls()
 }
 function controls(){
  let r=regions[active];if(!r)return;
@@ -744,12 +797,13 @@ cv.oncontextmenu=e=>e.preventDefault();
 cv.onpointerdown=e=>{
  if(!n||busy||pointer)return;status();cv.setPointerCapture(e.pointerId);
  let [x,y]=coords(e);pointer={x,y,orbit:tool==='orbit'||e.shiftKey||e.button!==0};
+ if(!pointer.orbit&&tool==='groups'){pointer=null;paintGroup(x,y);return}
  if(!pointer.orbit&&tool==='bucket'){pointer=null;bucket(x,y);return}
  if(!pointer.orbit){save();stroke={length:0,at:new Map(),best:new Float32Array(n).fill(Infinity)};trace(x,y)}
 };
 cv.onpointermove=e=>{
  let [x,y]=coords(e);
- if(tool!=='orbit'&&tool!=='bucket'&&!e.shiftKey){let s=$('ring').style;s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'}
+ if(tool!=='orbit'&&tool!=='bucket'&&tool!=='groups'&&!e.shiftKey){let s=$('ring').style;s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'}
  if(!pointer)return;
  if(pointer.orbit){yaw+=(x-pointer.x)*.009;pitch=Math.min(1.57,Math.max(-1.57,pitch+(y-pointer.y)*.009));render()}
  else trace(x,y);
@@ -785,7 +839,8 @@ function receive(m){
  if(m.project){clearInterval(retry);
  project=m.project;regions=[];active=0;n=0;dirty=false;changeSource(false,project.spools);
  $('height').textContent=project.height+' mm';$('object').replaceChildren(...project.objects.map(o=>new Option(o.name,o.id)));send('mesh');return}
- if(m.mesh){document.querySelector('.layout').inert=false;graph=null;topology=unpack(m.topology,Uint32Array);current=$('object').value;loadMesh(m.mesh);selectTool('orbit')}
+ if(m.mesh){document.querySelector('.layout').inert=false;graph=null;topology=unpack(m.topology,Uint32Array);current=$('object').value;loadMesh(m.mesh);setGroups(m);selectTool(groupFaces?'groups':'orbit')}
+ if(!m.mesh&&m.groupData){setGroups(m);selectTool('groups');status('Loaded '+groupTotal+' groups. Existing strokes kept.')}
  if(m.live){changeSource(true,m.live);if(m.live.length<m.detected)status('Only '+m.live.length+' of '+m.detected+' spools matched. Check presets in Prepare.',true)}
  if(m.ok){dirty=false;status(m.ok)}
  draw()
@@ -808,16 +863,148 @@ def snapshot(z,project,oid):
     return mesh,stamp.hexdigest()
 
 
+# Prism Groups 0.4.1 hashes welded ORIGINAL triangle indices and the vertex XML.
+# Prism Paint's preview has extra triangles per face. Never hash those instead.
+import io, zlib
+
+
+def group_identity(mesh,topology,fs):
+    native=array.array('I')
+    native.frombytes(base64.b64decode(topology))
+    welded=array.array('I')
+    points=array.array('f')
+    vertex_map=array.array('I')
+    for _,_,_,_,vs in mesh:
+        lookup={}
+        base=len(welded)
+        # The offset in Prism Groups is the number of preceding triangle indices.
+        local_base=len(vertex_map)
+        for v in vs:vertex_map.append(lookup.setdefault(v,len(lookup)))
+        del lookup
+        while len(welded)//3*4<len(native):
+            j=len(welded)//3*4
+            if native[j]>=len(vertex_map):break
+            for k in range(j,j+3):
+                if not local_base<=native[k]<len(vertex_map):raise PaintError('Invalid mesh part.')
+                welded.append(base+vertex_map[native[k]])
+                points.extend(vs[native[k]-local_base])
+    if len(welded)*4!=len(native)*3:raise PaintError('Missing mesh faces.')
+    encoded=base64.b64encode(welded)
+    old=hashlib.sha256(base64.b64encode(points))
+    old.update(encoded)
+    old.update(str(fs).encode())
+    key=hashlib.sha256(encoded)
+    for _,_,_,data,_ in mesh:
+        start=data.index(b'<vertices')
+        key.update(data[start:data.index(b'</vertices>',start)])
+    return (key.hexdigest(),len(native)//4),old.hexdigest()
+
+
+def group_member(key):
+    return 'Metadata/PrismGroups/'+key+'.json'
+
+
+def read_embedded(archive,key,count):
+    name=group_member(key)
+    if name not in archive.namelist():return None
+    if archive.getinfo(name).file_size>40*count+2048:raise PaintError('Group metadata is too large.')
+    return base64.b64decode(json.loads(archive.read(name))['session'],validate=True)
+
+
+def decode_groups(blob,count):
+    if blob[:4]!=b'PG01' or len(blob)>30*count+1024:
+        raise PaintError('Invalid group file. Export again from Prism Groups 0.4.1 or later.')
+    decoder=zlib.decompressobj()
+    raw=decoder.decompress(blob[36:],29*count+1)
+    if not decoder.eof or not 5*count<=len(raw)<=29*count or (len(raw)-5*count)%8:
+        raise PaintError('Invalid group size.')
+    labels=memoryview(raw)[:4*count].cast('I')
+    if not all(labels) or max(labels)>=4294967295:raise PaintError('Invalid face group IDs.')
+    tree=memoryview(raw)[5*count:].cast('I')
+    locked=[]
+    for i in range(0,len(tree),2):
+        child,parent=tree[i],tree[i+1]
+        if not child:locked.append(parent)
+        elif not 0<parent<child:raise PaintError('Invalid group hierarchy.')
+    return raw,locked
+
+
+def group_source(archive,storage,source,oid,legacy,key,count):
+    root=storage.parent/'prism_groups'
+    scope=hashlib.sha256(str((str(source or ''),oid)).encode()).hexdigest()[:20]
+    def local(suffix):
+        file=root/(key+suffix)
+        if file.is_file() and file.stat().st_size<=30*count+1024:return file.read_bytes()
+    def old_checkpoint():
+        file=root/(legacy+'.groups')
+        if file.is_file() and file.stat().st_size<=30*count+1024:
+            return b'PG01'+bytes(32)+file.read_bytes()
+    def project():
+        path=Path(source or '')
+        if path.is_absolute() and path.suffix.lower()=='.3mf' and path.is_file():
+            with ZipFile(path) as original:return read_embedded(original,key,count)
+    for title,reader in [('Local autosave',lambda:local('-'+scope+'.draft')),
+                         ('Project',lambda:read_embedded(archive,key,count)),
+                         ('Project',project),('Local checkpoint',lambda:local('.groups')),('Legacy checkpoint',old_checkpoint)]:
+        try:
+            data=reader()
+            if data:return data,title
+        except (OSError,BadZipFile,PermissionError,RuntimeError,ValueError,KeyError):
+            continue
+    return None,''
+
+
+def group_info(studio,blob,source):
+    key,count=studio.group_key
+    if not blob:
+        studio.groups=None
+        return {'groupData':'','groupSource':''}
+    raw,locks=decode_groups(blob,count)
+    studio.groups=raw
+    return {'groupData':base64.b64encode(raw[:4*count]).decode(),'groupSource':source,'groupLocks':locks}
+
+
+def import_groups(studio,msg):
+    key,count=studio.group_key
+    filename=msg['filename']
+    if len(msg['data'])>96*1024*1024:raise PaintError('Choose a file up to 64 MB.')
+    data=base64.b64decode(msg['data'],validate=True)
+    if filename.lower().endswith('.3mf'):
+        with ZipFile(io.BytesIO(data)) as archive:data=read_embedded(archive,key,count)
+    elif filename==studio.legacy_key+'.groups':
+        data=b'PG01'+bytes(32)+data
+    elif not (filename==key+'.groups' or (filename.startswith(key+'-') and filename.endswith('.draft'))):
+        data=None
+    if not data:raise PaintError('No matching groups for this mesh. Choose its Prism Groups 3MF export or original checkpoint.')
+    return group_info(studio,data,'Imported file')
+
+
+def export_groups(studio,changes,fs):
+    if not studio.groups:return
+    key,count=studio.group_key
+    raw=studio.groups
+    # Native paint already holds the gradient. Do not replay earlier solid colors over it.
+    clean=raw[:4*count]+bytes(count)+raw[5*count:]
+    packed=b'PG01'+hashlib.sha256(str(fs).encode()).digest()+zlib.compress(clean,2)
+    changes[group_member(key)]=json.dumps({'session':base64.b64encode(packed).decode()}).encode()
+
+
+
 class Studio:
     def __init__(self,storage):
         self.storage=Path(storage)
         self.storage.mkdir(exist_ok=True,parents=True)
         self.loaded=None
         self.cache=None
+        self.group_key=None
+        self.groups=None
 
     def handle(self,msg):
         try:
             action=msg['action']
+            if action=='importGroups':
+                if not self.cache or self.cache[0]!=msg['object']:raise PaintError('Refresh the model first.')
+                return import_groups(self,msg)
             if action=='lanes':
                 path=self.storage/'printer.txt'
                 if not path.exists():raise PaintError("Optional AFC setup: place your Moonraker base URL in printer.txt inside "+str(self.storage)+". Project mode works offline.")
@@ -845,7 +1032,19 @@ class Studio:
                     if action=='mesh':
                         blob,step,count,topology=preview(mesh)
                         self.cache=(oid,stamp,step,count)
-                        return {'mesh':blob,'count':count,'topology':topology}
+                        self.group_key,self.legacy_key=group_identity(mesh,topology,fs)
+                        self.groups=None
+                        result={'mesh':blob,'count':count,'topology':topology}
+                        try:
+                            result.update(group_info(self,*group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key)))
+                        except Exception:
+                            result.update(group_info(self,None,''))
+                        return result
+                    if action=='groups':
+                        if not self.cache or self.cache[:2]!=(oid,stamp):raise PaintError('Model changed. Refresh first.')
+                        data,title=group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key)
+                        if not data:raise PaintError('No accessible groups for this mesh. Import the matching Prism Groups 3MF.')
+                        return group_info(self,data,title)
                     if action!='apply':return {}
                     old_id,old_stamp,step,count=self.cache
                     if oid!=old_id or stamp!=old_stamp:raise PaintError("The model changed in Prepare. Refresh before painting.")
@@ -860,6 +1059,7 @@ class Studio:
                     if len(fade)!=count:raise PaintError('Refresh and redraw the stroke.')
                     edits=paint_mesh(mesh,step,count,regions,base64.b64decode(msg['mask'],validate=True),plans,fade)
                     changes={PROJECT:json.dumps(cfg,ensure_ascii=False,indent=2).encode()}
+                    export_groups(self,changes,fs)
                     for path,patches in edits.items():
                         raw=z.read(path)
                         for start,end,b in sorted(patches,reverse=True):raw=raw[:start]+b+raw[end:]

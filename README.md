@@ -14,11 +14,18 @@ Paint a gradient along a curved brush stroke or fill a surface with a blend that
 
 ![Radial bucket fill](Prism-Bucket.png)
 
+## Face Groups in 1.1.0
+
+1. Save the groups in Prism Groups. Open the same mesh in Prism Paint and select **Face Groups**.
+2. Use **Reload groups** after editing the segmentation. If automatic detection is unavailable, choose **Import groups** and select the matching editable 3MF, .groups or .draft file. Changing the mesh can prevent a match.
+3. Toggle **Show groups** to see the boundaries. Choose a gradient and click a group to paint all its faces, including hidden surfaces. The group tool respects locks. Use **+ Region** for another blend.
+4. Choose **Create painted copy** to export the result with the group definitions.
+
 ## Color and compatibility
 
 The preview approximates color. Mixed slots alternate physical filaments on whole layers. This affects all mixed colors in the copy. Opacity, orientation and layer height affect the print. More steps use more slots and can increase tool changes. Reduce steps if the project reaches 32 slots.
 
-The editor supports up to 12 regions and 650,000 preview triangles. Separate shared instances before painting. Detailed existing paint intersecting a brush boundary and projects with native gradient slots may need a clean working copy. Gray indicates areas outside your new selection.
+The editor supports up to 12 regions and 1,000,000 preview triangles. Separate shared instances before painting. Detailed existing paint intersecting a brush boundary and projects with native gradient slots may need a clean working copy. Gray indicates areas outside your new selection.
 
 Tested with the OrcaSlicer 2.5.3 Windows slicer and the Creator 5 profile. The UI was exercised in a browser test harness. Four-tool slicing passed for directional, curved and radial samples. Physical print quality and other operating systems remain unverified.
 
