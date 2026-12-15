@@ -5,8 +5,8 @@
 # [tool.orcaslicer.plugin]
 # name = "Prism Paint"
 # author = "tazhis"
-# description = "Paint gradients on Prism Groups face groups, brush strokes or whole models."
-# version = "1.4.0"
+# description = "Paint color textures and gradients on face groups, brush strokes or whole models."
+# version = "1.5.0"
 # ///
 
 import json
@@ -492,7 +492,7 @@ def ramp(config,allowed,regions):
         if len(materials)!=1 or not all(materials):raise PaintError('Use one material type across all regions.')
         if region['loop']:ids=ids+[ids[0]]
         n=region['steps']
-        if n not in (2,3,4,5,6,8,10):raise PaintError('Invalid steps.')
+        if not (region.get('texture') and n==1) and n not in (2,3,4,5,6,8,10):raise PaintError('Invalid steps.')
         colors=[code(ids[0])]
         for a,b in zip(ids,ids[1:]):
             for i in range(1,n):
@@ -510,9 +510,10 @@ def ramp(config,allowed,regions):
         if not math.isfinite(high-low) or high-low<.00001:raise PaintError('Change direction or paint a larger area.')
         plans.append((axis,low,high,colors))
     if total+len(mixes)>32:raise PaintError(f'Need {len(mixes)} new mixes but only {32-total} fit. Reduce steps or remove unused colors.')
-    if any(enabled(v) for v in config.get('filament_mixed_gradient',[])):
+    needs_blends = any(r['steps'] > 1 for r in regions)
+    if needs_blends and any(enabled(v) for v in config.get('filament_mixed_gradient',[])):
         raise PaintError('Use a copy without native gradient filaments. Whole-layer mixing would disable those gradients.')
-    append_mixed_filaments(config,mixes,split=False)
+    if needs_blends:append_mixed_filaments(config,mixes,split=False)
     for k in {k for r in regions for k in r['ids']}:
         config['filament_colour'][k-1]=allowed[k]['color']
     for recipe,slot in fixed_mix_slots(config).items():
@@ -554,6 +555,11 @@ def paint_mesh(mesh,step,count,regions,mask,plans,fade):
                 if depth>=7 or max(math.dist(a,b),math.dist(b,c),math.dist(c,a))<=step:
                     label=mask[cursor]
                     cursor+=1
+                    if label and regions[label-1].get('texture'):
+                        colors=plans[label-1][3]
+                        slot=fade[cursor-1]
+                        if not 1<=slot<=len(colors):raise PaintError('Invalid texture slot. Refresh the preview.')
+                        return colors[slot-1]
                     if label and fade[cursor-1]:
                         colors=plans[label-1][3]
                         return colors[round((fade[cursor-1]-1)*(len(colors)-1)/254)]
@@ -602,18 +608,40 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 <aside>
 <section><div class="row"><h3 class="grow">01 &nbsp; REGION</h3><button id="add">＋ Region</button></div>
 <div class="row"><select class="grow" id="active" aria-label="Active region"></select><button id="fill">Fill model</button><button id="clear">Clear</button></div>
+<style>
+#textureControls[hidden],#gradientControls[hidden],#stepRow[hidden],aside label[hidden],#bucketPanel label[hidden]{display:none!important}
+#pattern{margin-top:10px;flex:1;min-width:0}
+#textureControls label{font-size:12px}
+#textureControls .adjust{display:grid;grid-template-columns:56px 1fr 54px;gap:6px;align-items:center;margin:6px 0}
+#textureControls input[type=range]{width:100%;margin:0}
+#textureControls output{text-align:right;color:var(--mint);font-variant-numeric:tabular-nums}
+#sample{position:static;width:100%;height:56px;border-radius:7px;cursor:default;touch-action:auto}
+#shuffle{font-size:12px;padding:5px 8px}
+#hint{font-size:12px;color:#b8c3ce;line-height:1.45}
+#textureControls .row{flex-wrap:wrap}
+</style>
+<label style="gap:12px"><b style="padding-top:9px">Pattern</b><select id="pattern"><option value="">Gradient</option></select></label>
 <div id="hint"><small>Start with a brush or fill the whole model. Add a region for a different blend.</small></div></section>
 <section><h3>02 &nbsp; COLOR ORDER</h3><div class="row"><button id="project">Project</button><button class="grow" id="live">Read printer</button></div>
 <div id="msg"></div><div id="swatches"></div>
 <div class="row"><button id="all">All colors</button><button id="reverse">Reverse</button><label><input id="loop" type="checkbox">Loop</label></div>
 <div id="ramp"></div><small id="legend">Click a color to remove it, then click again to append.</small></section>
-<section><h3>03 &nbsp; GRADIENT</h3>
+<section><h3 id="effectTitle">03 &nbsp; GRADIENT</h3><div id="textureControls" hidden>
+<canvas id="sample" width="240" height="50" aria-label="Pattern sample"></canvas>
+<label class="adjust">Size<input id="scaleMM" type="range" min="2" max="80" step="1"><output id="scaleMMVal"></output></label>
+<label class="adjust">Density<input id="density" type="range" min="0" max="100"><output id="densityVal"></output></label>
+<label class="adjust">Strength<input id="strength" type="range" min="0" max="100"><output id="strengthVal"></output></label>
+<label class="adjust">Rotate<input id="rotation" type="range" min="-180" max="180"><output id="rotationVal"></output></label>
+<label class="adjust">Seed<input id="seed" type="range" min="0" max="999"><output id="seedVal"></output></label>
+<div class="row"><button id="shuffle">Shuffle</button><label><input type="checkbox" id="blend">Mix shades</label><label><input type="checkbox" id="economy">Economy</label></div>
+</div>
+<div id="gradientControls">
 <select class="wide" id="direction"><option value="custom">Diagonal · custom angle</option><option value="x">Left → Right · X</option><option value="z">Bottom → Top · Z</option><option value="y">Front → Back · Y</option><option value="xy">Across the bed · XY angle</option></select>
 <div id="angles" class="row"><input id="angle" type="range" min="-180" max="180" value="-25" class="grow"><span id="deg"></span></div>
-<div class="row" style="margin-top:8px"><span>Steps per pair</span><select class="grow" id="steps"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></div>
+</div><div id="stepRow" class="row" style="margin-top:8px"><span>Steps per pair</span><select class="grow" id="steps"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></div>
 <div id="notes" class="muted" style="margin-top:8px"></div></section>
 <button id="apply" class="wide" disabled>Save painted 3MF as…</button>
-<div class="muted" style="margin-top:9px">Approximate colors. Mixed shades alternate full layers throughout the project. Save your plate before opening the copy.</div>
+<div class="muted" style="margin-top:9px">Approximate colors. When enabled, mixed shades alternate full layers throughout the project. Save your plate before opening the copy.</div>
 </aside></div></main><style>
 #saveAs{background:#20232b;color:#eff3fa;border:1px solid #48505f;border-radius:14px;padding:18px;width:min(530px,95vw);max-height:94vh;overflow:auto;color-scheme:dark}
 #saveAs::backdrop{background:#070910ac}
@@ -681,7 +709,7 @@ $('cancelLoad').onclick=()=>{
  $('busy').textContent='Cancelling…';
 };
 function resetLarge(){
- batch=null;n=0;graph=verts=centers=proj=mask=hit=shade=depth=pixels=null;
+ texMesh=texOwner=texIndex=texSignature=null;batch=null;n=0;graph=verts=centers=proj=mask=hit=shade=depth=pixels=null;
  topology=fade=groupFaces=null;undo=[];regions=[];
  ctx.clearRect(0,0,cv.width,cv.height);
  $('stat').textContent='';
@@ -855,7 +883,7 @@ $('groupFile').onchange=async e=>{
 
 function bucket(x,y){
  const id=hit[Math.floor(y)*W+Math.floor(x)];if(id==null||id<0)return status('Click a surface on the model.',true);
- let mode=$('scope').value,radial=$('radial').checked,old=mask[id],targets=[];
+ let mode=$('scope').value,radial=!regions[active].pattern&&$('radial').checked,old=mask[id],targets=[];
  if(mode==='region'){
    if(!old)return status('Click an already painted region, or choose Surface.',true);
    for(let i=0;i<n;i++)if(mask[i]===old)targets.push(i);
@@ -881,7 +909,7 @@ function bucket(x,y){
  const dist=i=>Math.hypot(centers[3*i]-centers[3*id],centers[3*i+1]-centers[3*id+1],centers[3*i+2]-centers[3*id+2]);
  let far=.000001;if(radial)for(let i of targets)far=Math.max(far,dist(i));
  for(let i of targets){mask[i]=active+1;fade[i]=radial?1+Math.round(254*dist(i)/far):0}
- status((radial?'Radial':'Directional')+' fill · Region '+(active+1)+' · Undo to adjust the boundary.');
+ status((patterns[regions[active].pattern]||(radial?'Radial':'Directional'))+' fill · Region '+(active+1)+' · Undo to adjust the boundary.');
  draw()
 }
 function bucketControls(){
@@ -928,20 +956,159 @@ function render(){
 function axis(r){
  let a=r.angle*tau;return r.direction==='x'?[1,0,0]:r.direction==='z'?[0,0,1]:r.direction==='y'?[0,1,0]:r.direction==='xy'?[Math.cos(a),Math.sin(a),0]:[Math.cos(a),0,Math.sin(a)]
 }
+const patterns={
+ wood:'Wood Grain',marble:'Marble',sponge:'Sponge',mist:'Airbrush',leopard:'Leopard',
+ camo:'Camouflage',splash:'Splatter',noise:'Noise',fabric:'Fabric',dots:'Halftone',zebra:'Zebra',lava:'Lava'
+};
+const defaults={pattern:'',scaleMM:12,density:50,strength:100,rotation:0,seed:17,economy:false,blend:false};
+const clamp01=x=>Math.max(0,Math.min(1,x)),smooth=x=>x*x*(3-2*x),lerp=(a,b,t)=>a+(b-a)*t;
+function hash3(x,y,z,s){
+ let h=Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791)^Math.imul(s,1597334677);
+ h=Math.imul(h^(h>>>16),0x7feb352d);h=Math.imul(h^(h>>>15),0x846ca68b);
+ return ((h^(h>>>16))>>>0)/4294967296
+}
+function noise3(x,y,z,s){
+ const i=Math.floor(x),j=Math.floor(y),k=Math.floor(z),a=smooth(x-i),b=smooth(y-j),c=smooth(z-k);
+ const plane=l=>lerp(lerp(hash3(i,j,l,s),hash3(i+1,j,l,s),a),lerp(hash3(i,j+1,l,s),hash3(i+1,j+1,l,s),a),b);
+ return lerp(plane(k),plane(k+1),c)
+}
+// Two nearest jittered cells give continuous spots or veins across curved surfaces.
+function cell3(x,y,z,s,vein){
+ let first=10,second=10;
+ const X=Math.floor(x),Y=Math.floor(y),Z=Math.floor(z);
+ for(let i=X-1;i<=X+1;i++)for(let j=Y-1;j<=Y+1;j++)for(let k=Z-1;k<=Z+1;k++){
+  const dx=i+.18+.64*hash3(i,j,k,s)-x,dy=j+.18+.64*hash3(i,j,k,s+1)-y,dz=k+.18+.64*hash3(i,j,k,s+2)-z;
+  const v=dx*dx+dy*dy+dz*dz;
+  if(v<first){second=first;first=v}else if(v<second)second=v
+ }
+ return vein?Math.sqrt(second)-Math.sqrt(first):Math.sqrt(first)
+}
+function makeSampler(r){
+ const s=r.seed,co=Math.cos(r.rotation*tau),si=Math.sin(r.rotation*tau),d=r.density/100;
+ const scale=1/(r.scaleMM*(r.economy?1.65:1)),pi=Math.PI,t=pi*2,level=r.strength/100;
+ const freq=r.economy?3:7,kind=r.pattern;
+ function field(x,y,z){
+  const a=noise3(x,y,z,s),b=noise3(2.4*x,2.4*y,2.4*z,s+1),f=.7*a+.3*b;
+  let v;
+  switch(kind){
+   case 'wood':{
+    const grain=noise3(x*.36,y*3,z*3,s+8);
+    const ring=Math.hypot(y+2.8+.24*a,z+.33*a)+.08*grain+.12*b;
+    v=.45+.36*Math.sin(t*ring*2)+.19*Math.sin(t*ring*4)+.32*(grain-.5);break}
+   case 'marble':{
+    const vein=Math.abs(Math.sin(pi*(z+.32*x+.15*y+1.65*f+.12*noise3(x*5,y*5,z*5,s))));
+    v=.25*a+.82*Math.pow(1-vein,2.5);break}
+   case 'sponge':v=.38*b+.62*noise3(freq*x,freq*y,freq*z,s+3);break;
+   case 'mist':v=.5+(a-.5)*1.14+(hash3(Math.floor(x*freq*3),Math.floor(y*freq*3),Math.floor(z*freq*3),s)-.5)*.72;break;
+   case 'leopard':{
+    const dist=cell3(x+.25*b,y,z+.35*a,s,false);
+    v=Math.max(.35*(1-dist),1-Math.abs(dist-.34)*4.6)-.48*Math.max(0,b-.52);break}
+   case 'camo':v=.5+2.3*(noise3(x+.68*b,y+.42*f,z+.55*a,s+4)-.5);break;
+   case 'splash':v=Math.max(1.5-2.9*cell3(x+.19*b,y,z+.19*a,s,false),1.06-2.2*cell3(3*x,3*y,3*z,s+9,false));break;
+   case 'noise':v=.5+1.85*(f-.5);break;
+   case 'fabric':{
+    const u=(x+.28*y)*2+s*.17,w=(z-.35*y)*2+s*.29;
+    const warp=Math.sin(pi*u)**2,weft=Math.sin(pi*w)**2;
+    v=((Math.floor(u)+Math.floor(w))&1)?.75*warp+.25*weft:.2*warp+.6*weft;break}
+   case 'dots':{
+    const u=x+.32*y+s*.21,w=z-.28*y+s*.13;
+    v=1.04-1.95*Math.hypot(u-Math.round(u),w-Math.round(w))+.55*(a-.5);break}
+   case 'zebra':v=.5+.65*Math.sin(t*(x+.18*y+.68*noise3(.85*x,y,.46*z,s)+.15*b));break;
+   case 'lava':v=1.08-3.2*cell3(x+.43*b,y+.25*a,z+.36*b,s,true);break
+  }
+  return clamp01((v+(d-.5)*1.45)*level)
+ }
+ return (X,Y,Z)=>{
+  const x=(co*X-si*Z)*scale,y=Y*scale,z=(si*X+co*Z)*scale;
+  const v=field(x,y,z);
+  if(!r.economy)return v;
+  // Integrate a small physical neighborhood to suppress isolated flecks.
+  const h=Math.min(.16,.48*scale);
+  return (2*v+field(x+h,y+h,z+h)+field(x-h,y-h,z+h)+field(x+h,y-h,z-h)+field(x-h,y+h,z-h))/6
+ }
+}
+function texturedSteps(r){return r.pattern&&(!r.blend||r.economy)?1:r.steps}
+let texOwner,texIndex,texMesh,texSignature;
+function preparePatterns(){
+ if(!regions.some(r=>r.pattern)){
+  texMesh=texOwner=texIndex=texSignature=null;return
+ }
+ const key=JSON.stringify(regions.map(r=>[...Object.keys(defaults).map(k=>r[k]),r.colors.length]));
+ if(texMesh!==centers||texSignature!==key){
+  if(texOwner?.length!==n){texOwner=new Uint8Array(n);texIndex=new Uint8Array(n)}else texOwner.fill(0);
+  texMesh=centers;texSignature=key;
+  for(const r of regions)if(r.pattern)r.sample=makeSampler(r)
+ }
+}
+function textureSlot(i,r){
+ if(texOwner[i]!==mask[i]){
+  const p=i*3;
+  const value=r.sample(centers[p]-origin[0],centers[p+1]-origin[1],centers[p+2]-origin[2]);
+  texIndex[i]=Math.round(value*(r.colors.length-1));texOwner[i]=mask[i]
+ }
+ return texIndex[i]
+}
+function patternUI(r){
+ const enabled=!!r.pattern;
+ $('pattern').value=r.pattern;
+ $('textureControls').hidden=!enabled;
+ $('gradientControls').hidden=enabled;
+ $('stepRow').hidden=enabled&&(!r.blend||r.economy);
+ $('loop').parentElement.hidden=enabled;
+ $('radial').parentElement.hidden=enabled;
+ const fadeBtn=document.querySelector('[data-t="fade"]');
+ fadeBtn.disabled=enabled;fadeBtn.title=enabled?'Choose Gradient for a fading stroke.':'';
+ if(enabled&&tool==='fade')selectTool('brush');
+ updatePatternTip();
+ $('blend').disabled=r.economy;
+ for(const k of ['scaleMM','density','strength','rotation','seed']){
+  $(k).value=r[k];$(k+'Val').textContent=r[k]+({rotation:'°',scaleMM:' mm',seed:''}[k]??'%')
+ }
+ $('economy').checked=r.economy;$('blend').checked=r.blend&&!r.economy;
+ $('hint').textContent=enabled?'Brush, Bucket, Face Groups or Fill model. Changes affect this region only.':'Brush or fill the model. Add a region for a different blend.';
+ if(!enabled)return;
+ const canvas=$('sample'),context=canvas.getContext('2d'),w=canvas.width,h=canvas.height;
+ const data=context.createImageData(w,h),sample=makeSampler(r),colors=bands(r);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+  const color=colors[Math.round(sample((x-w/2)*.22,0,(h/2-y)*.22)*(colors.length-1))],i=(y*w+x)*4;
+  data.data[i]=color[0];data.data[i+1]=color[1];data.data[i+2]=color[2];data.data[i+3]=255
+ }
+ context.putImageData(data,0,0)
+}
+for(const [key,name] of Object.entries(patterns))$('pattern').add(new Option(name,key));
+let patternFrame=0;
+for(const k of Object.keys(defaults))$(k).oninput=()=>{
+ const r=regions[active];if(!r)return;
+ r[k]=$(k).type==='checkbox'?$(k).checked:k==='pattern'?$(k).value:Number($(k).value);
+ if(r.count)dirty=true;
+ if(k==='pattern')status();
+ if(k==='pattern'&&r.pattern&&tool==='orbit')selectTool('brush');
+ if(!patternFrame)patternFrame=requestAnimationFrame(()=>{patternFrame=0;if(!busy)controls()})
+};
+$('shuffle').onclick=()=>{const seed=$('seed');seed.value=(+seed.value+1+Math.floor(Math.random()*998))%1000;seed.oninput()};
+
+function updatePatternTip(){
+ const showing=regions[active]?.pattern;
+ $('tip').textContent=(showing&&({groups:'Click a group to apply this pattern. Guide colors stay out of the export.',bucket:'Click a surface to fill it with the current pattern.',brush:'Drag to paint the pattern. Size below the model controls brush width.'})[tool])||tips[tool]
+}
+
+
 function bands(r){
+ const steps=texturedSteps(r);
  let colors=r.ids.map(id=>spools.find(f=>f.id===id)?.color||'#888888').map(hex=>[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)));
  if(!colors.length)return [[147,151,166]];
- if(r.loop)colors.push(colors[0]);
+ if(!r.pattern&&r.loop)colors.push(colors[0]);
  let ramp=[colors[0]];
- for(let j=1;j<colors.length;j++)for(let k=1;k<=r.steps;k++)ramp.push(colors[j].map((v,i)=>Math.round((colors[j-1][i]*(r.steps-k)+v*k)/r.steps)));
+ for(let j=1;j<colors.length;j++)for(let k=1;k<=steps;k++)ramp.push(colors[j].map((v,i)=>Math.round((colors[j-1][i]*(steps-k)+v*k)/steps)));
  return ramp
 }
 function draw(){
  if(!n||!pixels||!regions.length)return;
  const data=pixels.data;let used=0;
  for(let r of regions){r.axis=axis(r);r.extent=[Infinity,-Infinity];r.colors=bands(r);r.count=0}
+ preparePatterns();
  for(let i=0;i<n;i++)if(mask[i]){
- let r=regions[mask[i]-1];r.count++;used++;if(fade[i])continue;
+ let r=regions[mask[i]-1];r.count++;used++;if(r.pattern||fade[i])continue;
  let [x,y,z]=r.axis;
  for(let j=9*i;j<9*i+9;j+=3){let f=verts[j]*x+verts[j+1]*y+verts[j+2]*z;r.extent[0]=Math.min(f,r.extent[0]);r.extent[1]=Math.max(f,r.extent[1])}
  }
@@ -952,34 +1119,36 @@ function draw(){
  let rgb=guides?(groupLocks.has(groupFaces[t])?[99,103,116]:guideColors[groupFaces[t]%guideColors.length]):neutral;
  if(mask[t]){
  let r=regions[mask[t]-1],a=r.axis,p=t*3;
+ if(r.pattern)rgb=r.colors[textureSlot(t,r)];else{
  let ratio=fade[t]?(fade[t]-1)/254:(centers[p]*a[0]+centers[p+1]*a[1]+centers[p+2]*a[2]-r.extent[0])/(r.extent[1]-r.extent[0]);
- rgb=r.colors[Math.min(r.colors.length-1,Math.max(0,Math.round(ratio*(r.colors.length-1))))]}
+ rgb=r.colors[Math.min(r.colors.length-1,Math.max(0,Math.round(ratio*(r.colors.length-1))))]}}
  if(guides&&((i>=W&&hit[i-W]>=0&&groupFaces[hit[i-W]]!==groupFaces[t])||(i%W&&hit[i-1]>=0&&groupFaces[hit[i-1]]!==groupFaces[t])))rgb=[42,49,64];
  data[j]=rgb[0]*shade[t];data[j+1]=rgb[1]*shade[t];data[j+2]=rgb[2]*shade[t];data[j+3]=255
  }
  ctx.putImageData(pixels,0,0);$('stat').textContent=used?'Painted regions · '+regions.filter(r=>r.count).length+'    /    Gray areas unchanged':'Unpainted · Gray areas unchanged';
  if(guides)$('stat').textContent=groupTotal+(groupTotal===1?' face group':' face groups')+' · Guides only on unpainted faces';
  $('undo').disabled=!undo.length;
- $('undo').disabled=!undo.length;
  $('apply').disabled=busy||!used||regions.some(r=>r.count&&r.ids.length<2)
 }
 function queue(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}
 function save(){undo.push([mask.slice(),fade.slice()]);if(undo.length>Math.min(14,Math.max(2,Math.floor(64000000/n))))undo.shift();dirty=true}
 function selectTool(t){
- tool=t;bucketControls();$('groupPanel').style.display=t==='groups'?'block':'none';queue();$('tip').textContent=tips[t];cv.style.cursor=t==='orbit'?'grab':'crosshair';
+ tool=t;bucketControls();$('groupPanel').style.display=t==='groups'?'block':'none';queue();updatePatternTip();cv.style.cursor=t==='orbit'?'grab':'crosshair';
  for(let button of $('tools').querySelectorAll('[data-t]'))button.classList.toggle('on',button.dataset.t===t);
  $('ring').style.display='none'
 }
 function addRegion(){
  if(regions.length>=12)return status('Up to 12 regions per model.',true);
  const r=regions[active];
- regions.push(r?{...r,ids:[...r.ids]}:{ids:spools.slice(0,4).map(f=>f.id),loop:false,direction:'custom',angle:-25,steps:4});
+ regions.push(r?{...r,ids:[...r.ids]}:{...defaults,ids:spools.slice(0,4).map(f=>f.id),loop:false,direction:'custom',angle:-25,steps:4});
  active=regions.length-1;
  $('active').replaceChildren(...regions.map((r,i)=>new Option('Region '+(i+1),i)));$('active').value=active;
  if(active&&tool!=='groups')selectTool('brush');controls()
 }
 function controls(){
  let r=regions[active];if(!r)return;
+ patternUI(r);
+ $('effectTitle').textContent=r.pattern?'03   COLOR TEXTURE':'03   GRADIENT';
  $('active').value=active;$('direction').value=r.direction;$('angle').value=r.angle;$('deg').textContent=r.angle+'°';$('angles').style.display=['xy','custom'].includes(r.direction)?'flex':'none';$('steps').value=r.steps;$('loop').checked=r.loop;
  $('swatches').replaceChildren();
  for(let f of spools){
@@ -989,7 +1158,7 @@ function controls(){
  let hex=document.createElement('small');hex.textContent=f.color;txt.append(document.createElement('br'),hex);
  btn.append(dot,txt);btn.onclick=()=>{if(i>=0)r.ids.splice(i,1);else if(r.ids.length<4)r.ids.push(f.id);else return status('Select up to four colors.',true);controls()};$('swatches').append(btn)}
  const b=bands(r);$('ramp').style.background=b.length<2?'#474958':'linear-gradient(90deg,'+b.map((c,i)=>'rgb('+c.join(',')+') '+(100*i/b.length)+'% '+(100*(i+1)/b.length)+'%').join(',')+')';
- $('notes').textContent=b.length+' bands · '+project.free+' free slots. Fade follows your stroke instead of the axis.';
+ $('notes').textContent=r.pattern?(r.economy?'Economy enlarges patterns and softens small specks. Check changes in Slice Preview.':r.blend?b.length+' shades · Uses whole-layer mixing.':'Spool colors only. Fine details depend on face size and nozzle width.'):b.length+' bands · '+project.free+' free slots. Fade follows your stroke instead of the axis.';
  $('msg').textContent=source;$('live').classList.toggle('on',live);$('project').classList.toggle('on',!live);draw()
 }
 function changeSource(fromPrinter,items){
@@ -1116,7 +1285,13 @@ $('live').onclick=()=>send('lanes');
 $('apply').onclick=openSave;
 function exportCopy(dest){
  draw();let used=regions.filter(r=>r.count),map=[0,...regions.map(r=>used.indexOf(r)+1)];
- send('apply',{...dest,live,regions:used.map(({ids,axis,extent,loop,steps})=>({ids,axis,extent,loop,steps})),mask:encode(mask.map(x=>map[x])),fade:encode(fade)})
+ // Texture regions store a 1-based palette index in the existing per-face channel.
+ // Keep stroke distances intact so switching back to Gradient is reversible.
+ const out=used.some(r=>r.pattern)?fade.slice():fade;
+ if(out!==fade)for(let i=0;i<n;i++)if(mask[i]){
+  const r=regions[mask[i]-1];if(r.pattern)out[i]=textureSlot(i,r)+1
+ }
+ send('apply',{...dest,live,regions:used.map(r=>({ids:r.ids,axis:r.axis,extent:r.extent,loop:!r.pattern&&r.loop,steps:texturedSteps(r),texture:!!r.pattern})),mask:encode(mask.map(x=>map[x])),fade:encode(out)})
 };
 let current;
 function discard(){return !dirty||confirm('Discard current brush strokes and reload the model?')}

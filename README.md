@@ -48,6 +48,17 @@ The memory check uses available physical memory where supported and a browser me
 
 Browser tests covered synthetic curved grids up to 10 million triangles. A separate 3MF round-trip test verified original geometry and unchanged unselected faces on a 1,048,576-triangle grid. These tests used a simulated host. Real-world performance depends on mesh complexity, available memory and the embedded browser.
 
+## Color textures
+
+1. Choose a **Pattern** in the Region section and select two to four compatible filaments. Keep **Gradient** for directional blends and Fade strokes.
+2. Drag with **Brush**, click with **Bucket** or **Face Groups**, or choose **Fill model**. Add a region to use another pattern without changing the first one.
+3. Adjust size in millimeters, density, strength and rotation. Lower strength favors the first color. Use **Shuffle** to try another arrangement or set a seed to repeat one. Rotating the camera leaves the pattern in place.
+4. Save the 3MF copy and inspect it in Slice Preview. Surface colors are baked into the file. Pattern controls and seeds belong to the editing session.
+
+Choose from Wood Grain, Marble, Sponge, Airbrush, Leopard, Camouflage, Splatter, Noise, Fabric, Halftone, Zebra and Lava. The pattern uses 3D coordinates and changes color only. Fine detail depends on the size of the mesh faces, the preview sampling resolution and the printer.
+
+By default, textures use the selected physical colors. **Mix shades** adds intermediate whole-layer blends using Steps per pair. **Economy** disables intermediate shades, enlarges the pattern and smooths small flecks. Compare actual tool changes after slicing, since savings depend on the model and colors.
+
 ## Choosing where to save
 
 Each 3MF export opens a Save As dialog. The starting folder is the project folder, or your home folder for an untitled plate. Click **Browse folder** to explore subfolders, use **Parent** to move up, or paste a full folder path. Choose a name and click **Save 3MF**. OrcaSlicer may ask for folder access. If needed, choose **Plugin folder** instead.
