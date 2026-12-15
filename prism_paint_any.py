@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint gradients on Prism Groups face groups, brush strokes or whole models."
-# version = "1.3.0"
+# version = "1.4.0"
 # ///
 
 import json
@@ -576,6 +576,11 @@ def paint_mesh(mesh,step,count,regions,mask,plans,fade):
 
 PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 *{box-sizing:border-box}body{margin:0;background:#191b20;color:#f4f6fa;font:13px "Segoe UI",sans-serif;--edge:#3c4049;--mint:#6ce0cb}main{max-width:1550px;margin:auto;padding:18px}header,.row{display:flex;align-items:center;gap:8px}header{margin-bottom:14px}h1{font-size:20px;letter-spacing:-.5px;margin:0 12px 0 0}header:before{content:'';width:26px;height:25px;background:linear-gradient(115deg,#55d9de 20%,#e8f277 40%,#fc9b83 60%,#bf7ff0 80%);clip-path:polygon(50% 0,100% 100%,0 100%)}button,select{font:inherit;color:inherit;background:#30343c;border:1px solid var(--edge);border-radius:7px;padding:8px;cursor:pointer;min-width:0}button:hover{border-color:var(--mint)}button:disabled{opacity:.45;cursor:default}.on{background:#184742;color:#9dfff0;border-color:#4ca99b}input{accent-color:var(--mint);min-width:0}.grow,header select{flex:1}.layout{display:grid;grid-template-columns:minmax(280px,1fr) 330px;gap:14px}.viewer,aside{border:1px solid var(--edge);border-radius:13px;overflow:hidden;background:#23262c}.viewer{position:sticky;top:10px;height:calc(100vh - 125px);min-height:400px;max-height:900px;display:flex;flex-direction:column}.tools{padding:10px;flex-wrap:wrap}.tools button{flex:1}.scene{position:relative;flex:1;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#373c49,#1c1e24)}canvas{display:block;width:100%;height:100%;position:absolute;touch-action:none;cursor:grab}#ring{display:none;border:1px solid white;box-shadow:0 0 0 1px #1118;border-radius:100%;pointer-events:none;position:absolute;transform:translate(-50%,-50%)}#tip{padding:10px 13px;color:#c3c8d1;min-height:44px}aside{padding:15px}section+section{margin-top:13px;border-top:1px solid var(--edge);padding-top:12px}h3{font-size:12px;margin:0 0 8px;color:#c9cfd8;letter-spacing:.45px}small,.muted{color:#acb5c4;line-height:1.45}#swatches{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:9px 0}.chip{display:flex;gap:7px;align-items:center;text-align:left;font-size:12px}.dot{width:24px;height:24px;flex:none;border-radius:50%;display:grid;place-items:center;border:1px solid #fff4;font-weight:700;color:white;text-shadow:0 1px 4px #000,0 0 3px black}.chip small{font-size:10px}#ramp{height:30px;border-radius:6px;margin:9px 0;background:#363943}.wide{width:100%}#apply{background:#72e2cd;color:#142b2b;font-weight:700;padding:11px;margin-top:12px}#status{margin:10px 0;color:var(--mint);overflow-wrap:anywhere}#status.err{color:#ffb09d}label{display:flex;align-items:center;gap:5px}#angle{width:125px}#radius{width:94px}#stat{position:absolute;bottom:12px;left:14px;color:#ddd;pointer-events:none}#undo{margin-left:auto}#busy{color:#ffd489}#msg{padding:7px 0;font-size:12px}#hint{margin-top:7px}#height{white-space:nowrap}#active{max-width:150px}@media(max-width:860px){main{padding:8px}.layout{gap:7px;grid-template-columns:minmax(245px,1fr) 277px}aside{padding:10px}button,select{padding:6px}.tools{gap:4px}#height{display:none}}@media(max-width:560px){.layout{display:block}.viewer{position:relative;height:420px;top:0}aside{margin-top:10px}}
+#tip{padding:7px 12px 2px;min-height:0;font-size:12px;line-height:1.4}
+.viewer .navHelp{font-size:12px;line-height:1.55;color:#b8c3ce;padding:3px 12px 9px}
+#view:focus{outline:none}#view:focus-visible{outline:2px solid var(--mint);outline-offset:-2px}
+.viewer .scene{min-height:110px}
+@media(max-width:860px){.viewer .navHelp{font-size:11px;padding:3px 8px 6px}.viewer{min-height:540px}}
 </style><main>
 <header><h1>Prism Paint</h1><select id="object" aria-label="Model"></select><small id="height"></small><button id="refresh">Refresh</button></header>
 <div id="busy" role="status"></div><div id="loading" hidden style="margin:8px 0"><progress id="progress" max="100" style="width:min(65%,460px);accent-color:#6ce0cb"></progress> <button id="cancelLoad">Cancel loading</button></div><div id="status" role="status"></div>
@@ -593,7 +598,7 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 <label><input type="checkbox" id="radial" checked>Radial fade</label></div>
 <label id="limitRow">Tolerance <input id="limit" class="grow" type="range" min="1" max="150" value="45"><span id="limitText"></span></label></div>
 <div class="scene" id="scene"><canvas id="view"></canvas><div id="ring"></div><span id="stat"></span></div>
-<div class="row tools"><button id="reset">Front</button><button id="iso">3D</button><label>Size <input type="range" id="radius" min="4" max="96" value="28"></label><span id="px"></span></div><div id="tip"></div></div>
+<div class="row tools"><button id="reset">Front</button><button id="iso">3D</button><label>Size <input type="range" id="radius" min="4" max="96" value="28"></label><span id="px"></span></div><div id="tip"></div><div class="navHelp">Shift + drag to rotate · Right-drag to pan · Scroll to zoom<br>F Front &nbsp; · &nbsp; Home 3D &nbsp; · &nbsp; Esc Exit tool &nbsp; · &nbsp; <span id="keyUndo"></span> Undo &nbsp; · &nbsp; <span id="keySave"></span> Save</div></div>
 <aside>
 <section><div class="row"><h3 class="grow">01 &nbsp; REGION</h3><button id="add">＋ Region</button></div>
 <div class="row"><select class="grow" id="active" aria-label="Active region"></select><button id="fill">Fill model</button><button id="clear">Clear</button></div>
@@ -638,7 +643,7 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 const $=id=>document.getElementById(id),cv=$('view'),ctx=cv.getContext('2d'),tau=Math.PI/180;
 let project,spools=[],live=false,regions=[],active=0,tool='orbit',verts,mask,fade,undo=[],n=0,W,H,depth,hit,shade,pixels,centers,proj,origin,size;
 let yaw=-.32,pitch=.22,zoom=1,pointer=null,busy=false,frame=0,stroke,source='',dirty=false;
-const tips={groups:'Click a group to apply the active gradient. Shift-drag to rotate. Guide colors are not exported.',bucket:'Click a surface to fill. Radial fade spreads from the click. Turn it off to use the direction. Shift-drag to orbit.',orbit:'Drag to rotate · Wheel to zoom · Right-drag to rotate in any mode.',brush:'Paint visible surfaces. The direction follows the selected axis. Shift-drag to orbit.',fade:'Drag a continuous path. Colors follow the stroke from start to finish. Shift-drag to orbit.',erase:'Remove the active region from the visible surface. Undo restores the previous stroke.'};
+const tips={groups:'Click a group to apply the gradient. Guide colors stay out of the export.',bucket:'Click a surface to fill it. Radial fade starts at the click point.',orbit:'Drag to rotate. Choose a painting tool or fill the model.',brush:'Drag to paint in the selected gradient direction.',fade:'Drag a continuous stroke to blend colors along its path.',erase:'Drag to remove paint from the active region.'};
 function status(text='',err=false){$('status').textContent=text;$('status').className=err?'err':''}
 function edgeIndex(ids,stride,count,adj){
  // Chained buckets store edge indices only. Always compare both endpoints.
@@ -755,7 +760,7 @@ function previewMotion(){
   const stride=Math.max(1,Math.floor(n/240000));
   for(let t=0;t<n;t+=stride){
    const i=t*3,x=centers[i]-origin[0],y=centers[i+1]-origin[1],z=centers[i+2]-origin[2],v=b*x+a*y;
-   const u=Math.floor(W/2+0+k*(a*x-b*y)),j=Math.floor(H/2+0-k*(c*z+d*v)),h=d*z-c*v;
+   const u=Math.floor(W/2+panX+k*(a*x-b*y)),j=Math.floor(H/2+panY-k*(c*z+d*v)),h=d*z-c*v;
    if(u<0||j<0||u>=W-1||j>=H-1)continue;
    const idx=j*W+u;if(h<=depth[idx])continue;depth[idx]=h;
    const l=Math.max(60,Math.min(230,150+155*h/size));
@@ -894,7 +899,7 @@ function loadMesh(blob){
  for(let i=0;i<verts.length;i++){let j=i%3;lo[j]=Math.min(lo[j],verts[i]);hi[j]=Math.max(hi[j],verts[i])}
  origin=lo.map((v,i)=>(v+hi[i])/2);size=Math.max(...hi.map((v,i)=>v-lo[i]));
  for(let i=0;i<n;i++)for(let j=0;j<3;j++)centers[3*i+j]=(verts[9*i+j]+verts[9*i+3+j]+verts[9*i+6+j])/3;
- regions=[];zoom=1;addRegion();resize()
+ regions=[];yaw=-.32;pitch=.22;panX=panY=0;zoom=1;addRegion();resize()
 }
 function resize(){
  if(!n)return;
@@ -906,7 +911,7 @@ function render(){
  let a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch),k=.76*zoom*Math.min(W,H)/size;
  for(let i=0;i<verts.length;i+=3){
  let x=verts[i]-origin[0],y=verts[i+1]-origin[1],z=verts[i+2]-origin[2],v=b*x+a*y;
- proj[i]=W/2+k*(a*x-b*y);proj[i+1]=H/2-k*(c*z+d*v);proj[i+2]=k*(d*z-c*v)}
+ proj[i]=W/2+panX+k*(a*x-b*y);proj[i+1]=H/2+panY-k*(c*z+d*v);proj[i+2]=k*(d*z-c*v)}
  hit.fill(-1);depth.fill(-Infinity);
  for(let t=0,i=0;t<n;t++,i+=9){
  let x=proj[i],y=proj[i+1],z=proj[i+2],u=proj[i+3]-x,v=proj[i+4]-y,w=proj[i+5]-z,l=proj[i+6]-x,m=proj[i+7]-y,o=proj[i+8]-z;
@@ -954,6 +959,7 @@ function draw(){
  }
  ctx.putImageData(pixels,0,0);$('stat').textContent=used?'Painted regions · '+regions.filter(r=>r.count).length+'    /    Gray areas unchanged':'Unpainted · Gray areas unchanged';
  if(guides)$('stat').textContent=groupTotal+(groupTotal===1?' face group':' face groups')+' · Guides only on unpainted faces';
+ $('undo').disabled=!undo.length;
  $('undo').disabled=!undo.length;
  $('apply').disabled=busy||!used||regions.some(r=>r.count&&r.ids.length<2)
 }
@@ -1006,37 +1012,105 @@ function trace(x,y){
  if(tool==='fade')for(let [id,d] of stroke.at)fade[id]=1+Math.round(254*d/Math.max(.01,stroke.length));
  queue()
 }
+// Shared Prism navigation. Keep camera gestures separate from editing tools.
+let panX=0,panY=0;
+function resetCamera(front=false){
+ if(!n||busy)return;
+ yaw=front?0:-.32;pitch=front?0:.22;panX=panY=0;zoom=1;
+ if(restoreTimer)finishMotion();else render()
+}
+function beginCamera(e){
+ return {id:e.pointerId,cx:e.clientX,cy:e.clientY,pan:e.button!==0,moved:false}
+}
+function moveCamera(e,state){
+ const dx=e.clientX-state.cx,dy=e.clientY-state.cy;
+ if(!state.moved&&Math.hypot(dx,dy)<3)return;
+ state.moved=true;state.cx=e.clientX;state.cy=e.clientY;
+ if(state.pan){
+  const box=cv.getBoundingClientRect();
+  panX+=dx*W/box.width;panY+=dy*H/box.height
+ }else{
+  yaw+=dx*.009;pitch=Math.max(-Math.PI,Math.min(Math.PI,pitch+dy*.009))
+ }
+ previewMotion()
+}
+function zoomBy(scale){
+ if(!n||busy)return;
+ zoom=Math.min(15,Math.max(.3,zoom*scale));previewMotion();
+ if(n>500000){clearTimeout(restoreTimer);restoreTimer=setTimeout(finishMotion,160)}
+}
 cv.oncontextmenu=e=>e.preventDefault();
+cv.onwheel=e=>{
+ e.preventDefault();
+ const unit=e.deltaMode===1?16:e.deltaMode===2?cv.clientHeight:1;
+ zoomBy(Math.exp(-e.deltaY*unit*.001))
+};
+cv.tabIndex=0;cv.setAttribute('aria-label','3D model');
+const viewFront=$('reset'),view3D=$('iso');
+viewFront.onclick=()=>resetCamera(true);view3D.onclick=()=>resetCamera();
+const modKey=/Mac/i.test(navigator.platform)?'⌘':'Ctrl+';
+$('keyUndo').textContent=modKey+'Z';$('keySave').textContent=modKey+'S';
+for(const [el,description,key] of [[viewFront,'Front view','F'],[view3D,'Reset 3D view','Home'],[$('undo'),'Undo',modKey+'Z'],[$('apply'),'Save 3MF as…',modKey+'S']]){
+ el.title=description+' ('+key+')';
+ el.setAttribute('aria-keyshortcuts',key.replace('Ctrl+','Control+').replace('⌘','Meta+'))
+}
+window.addEventListener('keydown',e=>{
+ if(e.defaultPrevented||e.isComposing||e.altKey||(e.shiftKey&&e.code!=="Equal")||busy||!n||pointer||
+    $('saveAs').open||e.target.closest?.('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable]'))return;
+ let run;
+ if(e.ctrlKey||e.metaKey){
+  if(e.code==='KeyZ')run=()=>$('undo').click();
+  if(e.code==='KeyS')run=()=>$('apply').click()
+ }else{
+  if(e.code==='Home')run=()=>view3D.click();
+  if(e.code==='KeyF')run=()=>viewFront.click();
+  if(e.code==='Escape')run=()=>{selectTool('orbit')};
+  if(e.code==='Equal'||e.code==='NumpadAdd')run=()=>zoomBy(1.2);
+  if(e.code==='Minus'||e.code==='NumpadSubtract')run=()=>zoomBy(1/1.2)
+ }
+ if(!run)return;
+ e.preventDefault();e.stopPropagation();
+ if(!e.repeat||/^(Equal|Minus|NumpadAdd|NumpadSubtract)$/.test(e.code))run()
+},true);
+
 cv.onpointerdown=e=>{
+ if(!n||busy||pointer||e.button>2||!e.isPrimary)return;
  if(restoreTimer)finishMotion();
- if(!n||busy||pointer)return;status();cv.setPointerCapture(e.pointerId);
- let [x,y]=coords(e);pointer={x,y,orbit:tool==='orbit'||e.shiftKey||e.button!==0};
- if(!pointer.orbit&&tool==='groups'){pointer=null;paintGroup(x,y);return}
- if(!pointer.orbit&&tool==='bucket'){pointer=null;bucket(x,y);return}
- if(!pointer.orbit){save();stroke={length:0,at:new Map(),best:new Float32Array(n).fill(Infinity)};trace(x,y)}
+ e.preventDefault();cv.focus({preventScroll:true});cv.setPointerCapture(e.pointerId);
+ if(tool==='orbit'||e.shiftKey||e.button!==0){
+  pointer=beginCamera(e);$('ring').style.display='none';return
+ }
+ status();let [x,y]=coords(e);
+ if(tool==='groups'){paintGroup(x,y);return}
+ if(tool==='bucket'){bucket(x,y);return}
+ pointer={x,y,id:e.pointerId,painting:true};
+ save();stroke={length:0,at:new Map(),best:new Float32Array(n).fill(Infinity)};trace(x,y)
 };
 cv.onpointermove=e=>{
- let [x,y]=coords(e);
- if(tool!=='orbit'&&tool!=='bucket'&&tool!=='groups'&&!e.shiftKey){let s=$('ring').style;s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'}
+ if(pointer&&pointer.id!==e.pointerId)return;
+ if(pointer&&!pointer.painting){moveCamera(e,pointer);return}
+ let s=$('ring').style;
+ if(['brush','fade','erase'].includes(tool)&&!e.shiftKey){
+  s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'
+ }else s.display='none';
  if(!pointer)return;
- if(pointer.orbit){yaw+=(x-pointer.x)*.009;pitch=Math.min(1.57,Math.max(-1.57,pitch+(y-pointer.y)*.009));previewMotion()}
- else trace(x,y);
- pointer.x=x;pointer.y=y
+ let [x,y]=coords(e);trace(x,y);pointer.x=x;pointer.y=y
 };
 cv.onpointerleave=()=>$('ring').style.display='none';
-cv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>{if(pointer?.orbit)finishMotion();pointer=null;stroke=null;queue()};
-cv.onwheel=e=>{e.preventDefault();zoom=Math.min(6,Math.max(.4,zoom*Math.exp(-e.deltaY*.001)));previewMotion();if(n>500000){clearTimeout(restoreTimer);restoreTimer=setTimeout(finishMotion,160)}};
+cv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=e=>{
+ if(pointer?.id!==e.pointerId)return;
+ if(pointer.moved)finishMotion();
+ const painted=pointer.painting;pointer=null;stroke=null;if(painted)queue()
+};
 $('tools').onclick=e=>{if(e.target.dataset.t)selectTool(e.target.dataset.t)};
 $('radius').oninput=()=>$('px').textContent=$('radius').value+' px';$('radius').oninput();
-$('undo').onclick=()=>{if(undo.length){[mask,fade]=undo.pop();draw()}};
+$('undo').onclick=()=>{if(undo.length){dirty=true;[mask,fade]=undo.pop();draw()}};
 $('fill').onclick=()=>{save();mask.fill(active+1);fade.fill(0);draw()};
 $('clear').onclick=()=>{save();for(let i=0;i<n;i++)if(mask[i]===active+1){mask[i]=0;fade[i]=0}draw()};
 $('add').onclick=addRegion;$('active').onchange=()=>{active=+$('active').value;controls()};
 $('reverse').onclick=()=>{regions[active].ids.reverse();controls()};
 $('all').onclick=()=>{regions[active].ids=spools.slice(0,4).map(f=>f.id);controls()};
 for(let key of ['angle','direction','loop','steps'])$(key).oninput=()=>{regions[active][key]=key==='loop'?$(key).checked:key==='direction'?$(key).value:Number($(key).value);controls()};
-$('iso').onclick=()=>{yaw=-.55;pitch=.45;zoom=1;render()};
-$('reset').onclick=()=>{yaw=pitch=0;zoom=1;render()};
 $('project').onclick=()=>changeSource(false,project.spools);
 $('live').onclick=()=>send('lanes');
 $('apply').onclick=openSave;
@@ -1122,7 +1196,7 @@ function receive(m){
  $('height').textContent=project.height+' mm';$('object').replaceChildren(...project.objects.map(o=>new Option(o.name,o.id)));send('mesh');return}
  if(m.mesh){document.querySelector('.layout').inert=false;current=$('object').value;
  if(m.prepared){
-  mask=new Uint8Array(n);fade=new Uint8Array(n);undo=[];dirty=false;regions=[];zoom=1;active=0;addRegion();resize()
+  mask=new Uint8Array(n);fade=new Uint8Array(n);undo=[];dirty=false;regions=[];yaw=-.32;pitch=.22;panX=panY=0;zoom=1;active=0;addRegion();resize()
  }else{graph=null;topology=unpack(m.topology,Uint32Array);loadMesh(m.mesh)}
  setGroups(m);selectTool(groupFaces?'groups':'orbit')}
  if(!m.mesh&&m.groupData){setGroups(m);selectTool('groups');status('Loaded '+groupTotal+' groups. Existing strokes kept.')}
