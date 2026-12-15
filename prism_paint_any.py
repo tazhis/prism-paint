@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint color textures and gradients on face groups, brush strokes or whole models."
-# version = "1.5.0"
+# version = "1.5.1"
 # ///
 
 import json
@@ -249,11 +249,16 @@ def save_destination(folder, filename):
     if not name or name.endswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
         raise PaintError("Enter a valid file name without a folder path.")
     target = directory / (name + ".3mf")
-    if target.is_reserved():
+    import os
+    reserved = os.path.isreserved(target) if hasattr(os.path, 'isreserved') else target.is_reserved()
+    if reserved:
         raise PaintError("Choose another file name.")
     if target.exists() or target.is_symlink():
         raise PaintError("That file already exists. Choose a different name.")
     return target
+
+
+COPY_SUFFIX = "-prism.3mf"
 
 
 def save_browser(studio, msg):
@@ -264,7 +269,7 @@ def save_browser(studio, msg):
             folder = project.parent if project.is_absolute() else Path.home()
             stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project.stem).strip() or "Model"
             reply.update(folder=str(folder), home=str(Path.home()), storage=str(studio.storage),
-                         filename=stem + "-prism.3mf")
+                         filename=stem + COPY_SUFFIX)
         else:
             folder = Path(msg["folder"])
             if not folder.is_absolute():
@@ -309,9 +314,25 @@ class LocalOnly(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def printer_url(host):
+    import ipaddress
+    reason = 'Use a Moonraker URL such as http://printer.local:7125 or http://[::1]:7125.'
+    if not isinstance(host, str) or not re.fullmatch(
+            r'https?://(?:[\w.\-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?/?', host):
+        raise PaintError(reason)
+    try:
+        url = urllib.parse.urlsplit(host)
+        if not url.hostname or url.port == 0:
+            raise ValueError
+        if url.netloc.startswith('['):
+            ipaddress.IPv6Address(url.hostname)
+    except ValueError as exc:
+        raise PaintError(reason) from exc
+    return host.rstrip('/')
+
+
 def loaded_spools(host):
-    if not re.fullmatch(r'https?://[\w.\-]+(?::\d+)?',host):
-        raise PaintError("No printer configured.")
+    host=printer_url(host)
     client=urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
     def get(route):
         with client.open(host+route,timeout=3) as res:
@@ -366,12 +387,14 @@ def children(a,b,c):
 
 def parts(z,project,oid,stream=False,budget=None):
     cfg,model,fs,objects=project
-    obj=next(o for o in objects if o["id"]==oid)
+    obj=next((o for o in objects if o['id']==oid),None)
+    if obj is None:raise PaintError('Select an available model and refresh.')
     items=[i for i in obj["items"] if i.get('printable','1')=='1']
     if len(items)!=1 or len(obj['items'])!=1:
         raise PaintError("Make this instance independent in Prepare before painting.")
     build=transform(items[0])
     root=model.find(f"{CORE}resources/{CORE}object[@id='{obj['model_id']}']")
+    if root is None:raise PaintError('Missing object in the model resources.')
     comps=root.findall(f'{CORE}components/{CORE}component')
     settings=obj['settings'].findall('part')
     refs=[]
@@ -393,7 +416,7 @@ def parts(z,project,oid,stream=False,budget=None):
         if budget and z.getinfo(path).file_size*4>budget:
             raise PaintError('Insufficient free memory for this mesh. Close other applications and refresh.')
         raw=z.read(path)
-        for match in re.finditer(rb'<object\b[^>]*\bid=["\x27](\d+)["\x27][^>]*>.*?</object>',raw,re.S):
+        for match in re.finditer(rb'<object\s[^>]*?(?<!\S)id\s*=\s*["\x27](\d+)["\x27][^>]*>.*?</object\s*>',raw,re.S):
             if match[1].decode()!=key:continue
             data=match[0]
             simple=re.compile(rb'<vertex\s+x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"\s*/?>')
@@ -403,12 +426,14 @@ def parts(z,project,oid,stream=False,budget=None):
                     if xyz:
                         coord=(float(xyz[1]),float(xyz[2]),float(xyz[3]))
                     else:
-                        attr=dict(re.findall(rb'([xyz])="([^"]+)"',v[0]))
+                        attr=dict(re.findall(rb'\s([xyz])\s*=\s*["\x27]([^"\x27]+)["\x27]',v[0]))
+                        if len(attr)!=3:raise PaintError('Missing vertex coordinates.')
                         coord=(float(attr[b'x']),float(attr[b'y']),float(attr[b'z']))
+                    if not all(map(math.isfinite,coord)):raise PaintError('Invalid vertex coordinates.')
                     if local!=IDENTITY:coord=point(coord,local)
                     yield coord if build==IDENTITY else point(coord,build)
             if budget:
-                estimated=data.count(b'<triangle ')*375+data.count(b'<vertex ')*180
+                estimated=(data.count(b'<triangle')-data.count(b'<triangles'))*375+data.count(b'<vertex')*180
                 budget-=estimated
                 if budget<0:raise PaintError('Not enough free memory for this mesh. Close applications and refresh.')
             verts=[]
@@ -422,12 +447,20 @@ def parts(z,project,oid,stream=False,budget=None):
 
 
 TRI=re.compile(rb'<triangle\s+[^>]*>')
-IDX=re.compile(rb'\bv([123])="(\d+)"')
-PAINT=re.compile(rb'\s+paint_color="([^"]*)"')
+IDX=re.compile(rb'\sv([123])\s*=\s*["\x27](\d+)["\x27]')
+PAINT=re.compile(rb'\s+paint_color\s*=\s*["\x27]([^"\x27]*)["\x27]')
+def triangle_indices(tag, vs):
+    ids = sorted(IDX.findall(tag))
+    if len(ids)!=3 or ids[0][0]!=b'1' or ids[1][0]!=b'2' or ids[2][0]!=b'3':
+        raise PaintError('A triangle needs exactly one v1, v2 and v3.')
+    indices = tuple(int(k) for _,k in ids)
+    if max(indices) >= len(vs):
+        raise PaintError('A triangle references a missing vertex.')
+    return indices
+
+
 def vertices_of(tag,vs):
-    ids=IDX.findall(tag)
-    if len(ids)!=3: raise PaintError('Invalid triangle in model.')
-    return tuple(vs[int(k)] for _,k in sorted(ids))
+    return tuple(vs[i] for i in triangle_indices(tag,vs))
 
 
 def subdivisions(abc,step,depth=0):
@@ -459,9 +492,10 @@ def preview(mesh):
         for _,_,_,data,vs in mesh:
             for tag in TRI.finditer(data):
                 before=len(buf)
-                for abc in subdivisions(vertices_of(tag[0],vs),step):
+                indices=triangle_indices(tag[0],vs)
+                for abc in subdivisions(tuple(vs[i] for i in indices),step):
                     for p in abc:buf.extend(p)
-                topology.extend(offset+int(k) for _,k in sorted(IDX.findall(tag[0])))
+                topology.extend(offset+i for i in indices)
                 topology.append((len(buf)-before)//9)
                 if len(buf)>9*limit:break
             offset+=len(vs)
@@ -1452,10 +1486,7 @@ def read_embedded(archive,key,count):
 def decode_groups(blob,count):
     if blob[:4]!=b'PG01' or len(blob)>30*count+1024:
         raise PaintError('Invalid group file. Export again from Prism Groups 0.4.1 or later.')
-    decoder=zlib.decompressobj()
-    raw=decoder.decompress(blob[36:],29*count+1)
-    if not decoder.eof or not 5*count<=len(raw)<=29*count or (len(raw)-5*count)%8:
-        raise PaintError('Invalid group size.')
+    raw=inflate(blob[36:],count)
     labels=memoryview(raw)[:4*count].cast('I')
     if not all(labels) or max(labels)>=4294967295:raise PaintError('Invalid face group IDs.')
     tree=memoryview(raw)[5*count:].cast('I')
@@ -1528,23 +1559,71 @@ def export_groups(studio,changes,fs):
 
 
 
-def memory_budget(renderer):
-    # Read available physical memory, never change system settings.
+def error_message(exc):
+    if isinstance(exc, MemoryError):
+        return "Not enough memory. Close other applications and try again."
+    return str(exc).strip() or type(exc).__name__
+
+
+def mac_available_memory():
+    # XNU HOST_VM_INFO64 starts with free, active, inactive and wired page counts.
+    # The free count already includes speculative pages. Inactive is an estimate.
+    import ctypes as c
     import os
-    available=0
+    lib = c.CDLL('/usr/lib/libSystem.B.dylib')
+    uint = c.c_uint32
+    lib.mach_host_self.restype = uint
+    lib.host_statistics64.argtypes = [uint, c.c_int, c.POINTER(uint), c.POINTER(uint)]
+    lib.mach_port_deallocate.argtypes = [uint, uint]
+    task = uint.in_dll(lib, 'mach_task_self_').value
+    stats = (uint * 64)()
+    count = uint(len(stats))
+    port = lib.mach_host_self()
+    if not port:
+        return 0
     try:
-        if os.name=='nt':
+        if lib.host_statistics64(port, 4, stats, c.byref(count)) or count.value < 4:
+            return 0
+        return (stats[0] + stats[2]) * os.sysconf('SC_PAGE_SIZE')
+    finally:
+        lib.mach_port_deallocate(task, port)
+
+
+def memory_budget(renderer):
+    import os, sys
+    available = 0
+    try:
+        if sys.platform == 'darwin':
+            available = mac_available_memory()
+        elif os.name == 'nt':
             import ctypes
-            stats=(ctypes.c_uint64*8)()
-            stats[0]=ctypes.sizeof(stats)
+            stats = (ctypes.c_uint64 * 8)()
+            stats[0] = ctypes.sizeof(stats)
             if ctypes.WinDLL('kernel32').GlobalMemoryStatusEx(ctypes.byref(stats)):
-                available=stats[2]
-        elif hasattr(os,'sysconf'):
-            available=os.sysconf('SC_AVPHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
-    except Exception:
-        pass
-    heap=int(renderer or 2**31)
-    return min((available or 3*2**30)*.70,heap*2)
+                available = stats[2]
+        elif hasattr(os, 'sysconf'):
+            pages = os.sysconf('SC_AVPHYS_PAGES')
+            if pages > 0:
+                available = pages * os.sysconf('SC_PAGE_SIZE')
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError):
+        available = 0
+    heap = int(renderer or 2**31)
+    return min((available if available > 0 else 3*2**30)*.70, heap*2)
+
+
+def inflate(data, count):
+    if count <= 0:
+        raise PaintError('Invalid face count.')
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(data, 29*count+1)
+    except zlib.error as exc:
+        raise PaintError('Damaged group data.') from exc
+    if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or not 5*count <= len(raw) <= 29*count or (len(raw)-5*count)%8):
+        raise PaintError('Damaged group data.')
+    return raw
+
 
 def staged(z,project,oid,msg):
     yield {'progress':'Reading geometry…'}
@@ -1578,10 +1657,7 @@ def staged(z,project,oid,msg):
         del lookup
         for match in TRI.finditer(data):
             tag=match[0]
-            indices=sorted(IDX.findall(tag))
-            if len(indices)!=3:raise PaintError('Invalid triangle.')
-            for _,k in indices:
-                j=int(k)
+            for j in triangle_indices(tag,vs):
                 verts.extend(vs[j])
                 welded.append(local[j])
                 ids.append(base+j)
@@ -1651,7 +1727,7 @@ class Studio:
             return end.value
         except Exception as e:
             self.pending=None
-            return {'error':str(e) or 'Not enough memory to load this model.'}
+            return {'error':error_message(e)}
 
     def process_one(self,msg):
         job=self.process(dict(msg,stream=False))
@@ -1747,7 +1823,7 @@ class Studio:
                     result=write_copy(z,output,changes)
             return {'ok':'Saved. Open as project in OrcaSlicer and verify tool mapping in Preview. File: '+str(result)}
         except Exception as e:
-            return {'error':str(e) or 'Could not read this model. Refresh and try again.'}
+            return {'error':error_message(e)}
 
 
 try:
