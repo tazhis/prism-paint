@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint gradients on Prism Groups face groups, brush strokes or whole models."
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 
 import json
@@ -110,7 +110,12 @@ def read_project(archive):
     if len(filaments) < 2:
         raise PaintError("Add at least two physical filament slots in OrcaSlicer and run the tool again.")
 
-    model = ET.fromstring(archive.read(MODEL))
+    model_xml=archive.read(MODEL)
+    if len(model_xml)>16000000:
+        # Only assembly references are needed here. Keep mesh XML in the ZIP.
+        model_xml=re.sub(rb'<mesh\b[^>]*>.*?</mesh>',b'<mesh/>',model_xml,flags=re.S)
+    model=ET.fromstring(model_xml)
+    del model_xml
     settings = ET.fromstring(archive.read(MODEL_SETTINGS))
     if model.get("unit", "millimeter") != "millimeter":
         raise PaintError("The project must use millimeters.")
@@ -324,7 +329,7 @@ def children(a,b,c):
     return ((a,d,f),(d,b,e),(e,c,f),(d,e,f))
 
 
-def parts(z,project,oid):
+def parts(z,project,oid,stream=False,budget=None):
     cfg,model,fs,objects=project
     obj=next(o for o in objects if o["id"]==oid)
     items=[i for i in obj["items"] if i.get('printable','1')=='1']
@@ -350,6 +355,8 @@ def parts(z,project,oid):
         if setting is not None and setting.get('subtype','normal_part')!='normal_part':continue
         refs.append((path,key,local))
     for path,key,local in refs:
+        if budget and z.getinfo(path).file_size*4>budget:
+            raise PaintError('Insufficient free memory for this mesh. Close other applications and refresh.')
         raw=z.read(path)
         for match in re.finditer(rb'<object\b[^>]*\bid=["\x27](\d+)["\x27][^>]*>.*?</object>',raw,re.S):
             if match[1].decode()!=key:continue
@@ -358,7 +365,14 @@ def parts(z,project,oid):
                 for v in re.finditer(rb'<vertex\s+[^>]*>',data):
                     attr=dict(re.findall(rb'([xyz])="([^"]+)"',v[0]))
                     yield point(point(tuple(float(attr[i]) for i in (b'x',b'y',b'z')),local),build)
-            verts=list(vertices())
+            if budget:
+                estimated=data.count(b'<triangle ')*375+data.count(b'<vertex ')*180
+                budget-=estimated
+                if budget<0:raise PaintError('Not enough free memory for this mesh. Close applications and refresh.')
+            verts=[]
+            for i,v in enumerate(vertices()):
+                verts.append(v)
+                if stream and i and not i%60000:yield {'progress':f'Reading vertices · {i:,}'}
             if not verts:raise PaintError("Open a mesh model with no nested assemblies.")
             yield path,match.start(),match.end(),data,verts
             break
@@ -395,6 +409,7 @@ def bounds(mesh):
 def preview(mesh):
     size=bounds(mesh)
     step=max(size/85,.35)
+    limit=max(1000000,sum(data.count(b'<triangle') for _,_,_,data,_ in mesh))
     for attempt in range(9):
         buf=array.array('f')
         topology=array.array('I')
@@ -406,12 +421,12 @@ def preview(mesh):
                     for p in abc:buf.extend(p)
                 topology.extend(offset+int(k) for _,k in sorted(IDX.findall(tag[0])))
                 topology.append((len(buf)-before)//9)
-                if len(buf)>9*1000000:break
+                if len(buf)>9*limit:break
             offset+=len(vs)
-            if len(buf)>9*1000000:break
-        if len(buf)<=9*1000000:break
+            if len(buf)>9*limit:break
+        if len(buf)<=9*limit:break
         step*=1.7
-        if attempt==8:raise PaintError('Simplify this model to fewer than 1,000,000 triangles in Prepare.')
+        if attempt==7:step=float('inf')
     if not buf:raise PaintError('No triangles found.')
     return base64.b64encode(buf.tobytes()).decode(),step,len(buf)//9,base64.b64encode(topology.tobytes()).decode()
 
@@ -511,7 +526,7 @@ def paint_mesh(mesh,step,count,regions,mask,plans,fade):
             clean=PAINT.sub(b'',tag)
             split=clean.rfind(b'/>') if clean.endswith(b'/>') else len(clean)-1
             return clean[:split]+b' paint_color="'+result.encode()+b'"'+clean[split:]
-        painted=TRI.sub(rewrite,data)
+        painted=rewrite_faces(data,rewrite)
         changes.setdefault(path,[]).append((start,end,painted))
     if cursor!=count:raise PaintError('Refresh the mesh.')
     return changes
@@ -521,7 +536,7 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 *{box-sizing:border-box}body{margin:0;background:#191b20;color:#f4f6fa;font:13px "Segoe UI",sans-serif;--edge:#3c4049;--mint:#6ce0cb}main{max-width:1550px;margin:auto;padding:18px}header,.row{display:flex;align-items:center;gap:8px}header{margin-bottom:14px}h1{font-size:20px;letter-spacing:-.5px;margin:0 12px 0 0}header:before{content:'';width:26px;height:25px;background:linear-gradient(115deg,#55d9de 20%,#e8f277 40%,#fc9b83 60%,#bf7ff0 80%);clip-path:polygon(50% 0,100% 100%,0 100%)}button,select{font:inherit;color:inherit;background:#30343c;border:1px solid var(--edge);border-radius:7px;padding:8px;cursor:pointer;min-width:0}button:hover{border-color:var(--mint)}button:disabled{opacity:.45;cursor:default}.on{background:#184742;color:#9dfff0;border-color:#4ca99b}input{accent-color:var(--mint);min-width:0}.grow,header select{flex:1}.layout{display:grid;grid-template-columns:minmax(280px,1fr) 330px;gap:14px}.viewer,aside{border:1px solid var(--edge);border-radius:13px;overflow:hidden;background:#23262c}.viewer{position:sticky;top:10px;height:calc(100vh - 125px);min-height:400px;max-height:900px;display:flex;flex-direction:column}.tools{padding:10px;flex-wrap:wrap}.tools button{flex:1}.scene{position:relative;flex:1;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#373c49,#1c1e24)}canvas{display:block;width:100%;height:100%;position:absolute;touch-action:none;cursor:grab}#ring{display:none;border:1px solid white;box-shadow:0 0 0 1px #1118;border-radius:100%;pointer-events:none;position:absolute;transform:translate(-50%,-50%)}#tip{padding:10px 13px;color:#c3c8d1;min-height:44px}aside{padding:15px}section+section{margin-top:13px;border-top:1px solid var(--edge);padding-top:12px}h3{font-size:12px;margin:0 0 8px;color:#c9cfd8;letter-spacing:.45px}small,.muted{color:#acb5c4;line-height:1.45}#swatches{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:9px 0}.chip{display:flex;gap:7px;align-items:center;text-align:left;font-size:12px}.dot{width:24px;height:24px;flex:none;border-radius:50%;display:grid;place-items:center;border:1px solid #fff4;font-weight:700;color:white;text-shadow:0 1px 4px #000,0 0 3px black}.chip small{font-size:10px}#ramp{height:30px;border-radius:6px;margin:9px 0;background:#363943}.wide{width:100%}#apply{background:#72e2cd;color:#142b2b;font-weight:700;padding:11px;margin-top:12px}#status{margin:10px 0;color:var(--mint);overflow-wrap:anywhere}#status.err{color:#ffb09d}label{display:flex;align-items:center;gap:5px}#angle{width:125px}#radius{width:94px}#stat{position:absolute;bottom:12px;left:14px;color:#ddd;pointer-events:none}#undo{margin-left:auto}#busy{color:#ffd489}#msg{padding:7px 0;font-size:12px}#hint{margin-top:7px}#height{white-space:nowrap}#active{max-width:150px}@media(max-width:860px){main{padding:8px}.layout{gap:7px;grid-template-columns:minmax(245px,1fr) 277px}aside{padding:10px}button,select{padding:6px}.tools{gap:4px}#height{display:none}}@media(max-width:560px){.layout{display:block}.viewer{position:relative;height:420px;top:0}aside{margin-top:10px}}
 </style><main>
 <header><h1>Prism Paint</h1><select id="object" aria-label="Model"></select><small id="height"></small><button id="refresh">Refresh</button></header>
-<div id="busy"></div><div id="status" role="status"></div>
+<div id="busy" role="status"></div><div id="loading" hidden style="margin:8px 0"><progress id="progress" max="100" style="width:min(65%,460px);accent-color:#6ce0cb"></progress> <button id="cancelLoad">Cancel loading</button></div><div id="status" role="status"></div>
 <div class="layout"><div class="viewer">
 <div class="row tools" id="tools"><button data-t="orbit" class="on">Orbit</button><button data-t="brush">Brush</button><button data-t="fade">✦ Fade</button><button data-t="bucket">Bucket</button><button data-t="groups" style="white-space:nowrap">Face Groups</button><button data-t="erase">Erase</button><button id="undo">Undo</button></div>
 <div id="groupPanel" style="display:none;padding:0 12px 10px">
@@ -559,33 +574,165 @@ let project,spools=[],live=false,regions=[],active=0,tool='orbit',verts,mask,fad
 let yaw=-.32,pitch=.22,zoom=1,pointer=null,busy=false,frame=0,stroke,source='',dirty=false;
 const tips={groups:'Click a group to apply the active gradient. Shift-drag to rotate. Guide colors are not exported.',bucket:'Click a surface to fill. Radial fade spreads from the click. Turn it off to use the direction. Shift-drag to orbit.',orbit:'Drag to rotate · Wheel to zoom · Right-drag to rotate in any mode.',brush:'Paint visible surfaces. The direction follows the selected axis. Shift-drag to orbit.',fade:'Drag a continuous path. Colors follow the stroke from start to finish. Shift-drag to orbit.',erase:'Remove the active region from the visible surface. Undo restores the previous stroke.'};
 function status(text='',err=false){$('status').textContent=text;$('status').className=err?'err':''}
+function edgeIndex(ids,stride,count,adj){
+ // Chained buckets store edge indices only. Always compare both endpoints.
+ const heads=new Int32Array(2*count+1),next=new Int32Array(3*count);
+ return function link(f,k){
+  const e=3*f+k,i=f*stride,u=ids[i+k],v=ids[i+(k+1)%3];
+  const h=((Math.imul(Math.min(u,v),73856093)^Math.imul(Math.max(u,v),19349663))>>>0)%heads.length;
+  for(let ptr=heads[h];ptr;ptr=next[ptr-1]){
+   const a=ptr-1,b=Math.floor(a/3),j=stride*b,r=ids[j+a%3],s=ids[j+(a+1)%3];
+   if((u===r&&v===s)||(u===s&&v===r)){
+    if(adj[a]===-1){adj[a]=f;adj[e]=b}
+    else if(adj[a]>=0){
+      const t=adj[a]*3;
+      for(let p=t;p<t+3;p++)if(adj[p]===b)adj[p]=-1;
+      adj[a]=-2
+    }
+    return
+   }
+  }
+  next[e]=heads[h];heads[h]=e+1
+ }
+}
+let batch=null,stopped=false,building=false;
+function memoryHint(){
+ const mem=performance.memory;
+ return mem?Math.max(1,mem.jsHeapSizeLimit-mem.usedJSHeapSize):Math.min(4096,(navigator.deviceMemory||4)*512)*1048576
+}
+function showProgress(text,percent){
+ $('busy').textContent=text;
+ $('loading').hidden=false;
+ if(percent==null)$('progress').removeAttribute('value');else $('progress').value=percent
+}
+$('cancelLoad').onclick=()=>{
+ stopped=true;
+ $('busy').textContent='Cancelling…';
+};
+function resetLarge(){
+ batch=null;n=0;graph=verts=centers=proj=mask=hit=shade=depth=pixels=null;
+ topology=fade=groupFaces=null;undo=[];regions=[];
+ ctx.clearRect(0,0,cv.width,cv.height);
+ $('stat').textContent='';
+}
+function stopLoad(reason){
+ resetLarge();building=false;stopped=false;$('loading').hidden=true;
+ busy=false;$('refresh').disabled=$('object').disabled=false;
+ $('busy').textContent='';document.querySelector('.layout').inert=true;
+ status(reason||'Loading cancelled. Refresh to reload.',true)
+}
+function consume(m){
+ if(stopped){
+  if(m.progress){orca.postMessage({action:'cancel'});return}
+  return stopLoad()
+ }
+ if(m.progress){
+  if(m.xyz){
+   if(!batch)batch={count:m.total,verts:new Float32Array(m.total*9),links:new Uint32Array(m.total*4),prior:null,done:0};
+   const v=unpack(m.xyz,Float32Array),l=unpack(m.links,Uint32Array);
+   if(batch.done+v.length/9!==m.done||l.length/4!==v.length/9)throw Error('Mesh packet out of order.');
+   batch.verts.set(v,batch.done*9);batch.links.set(l,batch.done*4);
+   if(m.painted)batch.prior.set(unpack(m.painted,Uint8Array),batch.done);
+   batch.done=m.done
+  }
+  showProgress(m.progress,m.total?65*m.done/m.total:null);
+  setTimeout(()=>orca.postMessage({action:stopped?'cancel':'next'}),0);
+  return
+ }
+ if(!batch||batch.done!==m.count)throw Error('Incomplete mesh. Refresh to reload.');
+ building=true;const data=batch;batch=null;
+ const iter=prepareLarge(data,m);
+ function advance(){
+  try{
+   if(stopped){iter.return();stopLoad();return}
+   const until=performance.now()+24;
+   do{
+    const part=iter.next();
+    if(part.done){
+     building=false;$('loading').hidden=true;
+     receive({...m,streamed:false,mesh:true,prepared:true});return
+    }
+    showProgress(part.value[0],part.value[1])
+   }while(performance.now()<until);
+   setTimeout(advance,0)
+  }catch(e){stopLoad(e.message)}
+ }
+ advance()
+}
+function* prepareLarge(data,m){
+ const count=data.count,v=data.verts;
+ let lo=[Infinity,Infinity,Infinity],hi=lo.map(x=>-x);
+ const mid=new Float32Array(count*3);
+ for(let i=0;i<count;i++){
+  for(let j=0;j<3;j++){
+   const p=i*9+j,x=v[p],y=v[p+3],z=v[p+6];
+   lo[j]=Math.min(lo[j],x,y,z);hi[j]=Math.max(hi[j],x,y,z);
+   mid[i*3+j]=(x+y+z)/3
+  }
+  if(i%100000===0)yield ['Measuring surface…',65+5*i/count]
+ }
+ origin=lo.map((x,i)=>(x+hi[i])/2);size=Math.max(.0001,...hi.map((x,i)=>x-lo[i]));
+ centers=mid;verts=v;proj=new Float32Array(v.length);
+ topology=data.links;
+ graph=yield* buildSteps();
+ yield ['Preparing full resolution…',98];
+ n=count
+}
+let lightFrame=0,restoreTimer=0;
+function previewMotion(){
+ if(n<=500000)return render();
+ if(lightFrame)return;
+ lightFrame=requestAnimationFrame(()=>{
+  lightFrame=0;if(!n||busy)return;
+  const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch),k=.76*zoom*Math.min(W,H)/size;
+  const px=pixels.data;px.fill(0);depth.fill(-Infinity);
+  const stride=Math.max(1,Math.floor(n/240000));
+  for(let t=0;t<n;t+=stride){
+   const i=t*3,x=centers[i]-origin[0],y=centers[i+1]-origin[1],z=centers[i+2]-origin[2],v=b*x+a*y;
+   const u=Math.floor(W/2+0+k*(a*x-b*y)),j=Math.floor(H/2+0-k*(c*z+d*v)),h=d*z-c*v;
+   if(u<0||j<0||u>=W-1||j>=H-1)continue;
+   const idx=j*W+u;if(h<=depth[idx])continue;depth[idx]=h;
+   const l=Math.max(60,Math.min(230,150+155*h/size));
+   for(let q=idx;q<=idx+W;q+=W)for(let r=q*4;r<=q*4+4;r+=4){
+    px[r]=l*.86;px[r+1]=l;px[r+2]=l*1.06;px[r+3]=255
+   }
+  }
+  ctx.putImageData(pixels,0,0)
+ })
+}
+function finishMotion(){
+ clearTimeout(restoreTimer);restoreTimer=0;
+ if(lightFrame)cancelAnimationFrame(lightFrame);lightFrame=0;
+ if(n>500000&&!busy)render()
+}
+
 function send(action,extra={}){
+ if(action==='mesh'&&!busy){
+  stopped=false;resetLarge();showProgress('Reading model…');extra={stream:true,heap:memoryHint()}
+ }
  if(busy)return;busy=true;status();document.querySelector('.layout').inert=true;$('object').disabled=true;$('refresh').disabled=true;$('busy').textContent=({mesh:'Preparing the 3D surface…',list:'Reading the current plate…',lanes:'Reading loaded spools…',groups:'Reading Prism Groups…',importGroups:'Checking group data…',apply:'Writing paint into a new 3MF…'})[action];
  $('apply').disabled=true;orca.postMessage({action,object:Number($('object').value),...extra})
 }
-function encode(arr){let s='';for(let i=0;i<arr.length;i+=24576)s+=String.fromCharCode(...arr.subarray(i,i+24576));return btoa(s)}
+function encode(arr){if(arr.toBase64)return arr.toBase64();let s='';for(let i=0;i<arr.length;i+=24576)s+=String.fromCharCode(...arr.subarray(i,i+24576));return btoa(s)}
 function unpack(str,Type){
+ if(Uint8Array.fromBase64)return new Type(Uint8Array.fromBase64(str).buffer);
  let bin=atob(str),bytes=new Uint8Array(bin.length);
  for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
  return new Type(bytes.buffer)
 }
 let topology,graph;
-function buildGraph(){
- const count=topology.length/4,first=new Uint32Array(count+1),adj=new Int32Array(3*count).fill(-1),normal=new Float32Array(3*count),edges=new Map();
- let base=1;
- for(let i=0;i<topology.length;i++)base=Math.max(base,topology[i]+1);
+function buildGraph(){const it=buildSteps();let a;do{a=it.next()}while(!a.done);return a.value}
+function* buildSteps(){
+ const count=topology.length/4,first=new Uint32Array(count+1),adj=new Int32Array(3*count).fill(-1),normal=new Float32Array(3*count),link=edgeIndex(topology,4,count,adj);
  for(let f=0;f<count;f++){
+   if(f%75000===0)yield ['Connecting faces…',70+27*f/count];
    const t=4*f,j=first[f]*9;
    first[f+1]=first[f]+topology[t+3];
    const x=verts[j+3]-verts[j],y=verts[j+4]-verts[j+1],z=verts[j+5]-verts[j+2],
          a=verts[j+6]-verts[j],b=verts[j+7]-verts[j+1],c=verts[j+8]-verts[j+2],
          nx=y*c-z*b,ny=z*a-x*c,nz=x*b-y*a,len=Math.hypot(nx,ny,nz)||1;
    normal[3*f]=nx/len;normal[3*f+1]=ny/len;normal[3*f+2]=nz/len;
-   for(let k=0;k<3;k++){
-     let u=topology[t+k],v=topology[t+(k+1)%3],key=Math.min(u,v)*base+Math.max(u,v),other=edges.get(key);
-     if(other===undefined)edges.set(key,3*f+k);
-     else {adj[3*f+k]=Math.floor(other/3);adj[other]=f;edges.delete(key)}
-   }
+   for(let k=0;k<3;k++)link(f,k)
  }
  return {first,adj,normal,count}
 }
@@ -603,7 +750,7 @@ function setGroups(m){
   if(start!==n)throw Error('Invalid preview mapping.');
   groupFaces=mapped;groupTotal=new Set(native).size
  }
- $('groupInfo').textContent=groupFaces?groupSource+' · '+groupTotal.toLocaleString()+' groups · '+groupLocks.size+' locked':'No matching groups. Save groups in Prism Groups 0.4.1+, then reload or import its 3MF.';
+ $('groupInfo').textContent=groupFaces?groupSource+' · '+groupTotal.toLocaleString()+(groupTotal===1?' group · ':' groups · ')+groupLocks.size+' locked':'No matching groups. Save groups in Prism Groups 0.4.1+, then reload or import its 3MF.';
  $('groupGuides').checked=true;
  $('groupClear').checked=false;
  $('groupPanel').style.display=tool==='groups'?'block':'none'
@@ -740,12 +887,12 @@ function draw(){
  data[j]=rgb[0]*shade[t];data[j+1]=rgb[1]*shade[t];data[j+2]=rgb[2]*shade[t];data[j+3]=255
  }
  ctx.putImageData(pixels,0,0);$('stat').textContent=used?'Painted regions · '+regions.filter(r=>r.count).length+'    /    Gray areas unchanged':'Unpainted · Gray areas unchanged';
- if(guides)$('stat').textContent=groupTotal+' face groups · Guides only on unpainted faces';
+ if(guides)$('stat').textContent=groupTotal+(groupTotal===1?' face group':' face groups')+' · Guides only on unpainted faces';
  $('undo').disabled=!undo.length;
  $('apply').disabled=busy||!used||regions.some(r=>r.count&&r.ids.length<2)
 }
 function queue(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw()})}
-function save(){undo.push([mask.slice(),fade.slice()]);if(undo.length>14)undo.shift();dirty=true}
+function save(){undo.push([mask.slice(),fade.slice()]);if(undo.length>Math.min(14,Math.max(2,Math.floor(64000000/n))))undo.shift();dirty=true}
 function selectTool(t){
  tool=t;bucketControls();$('groupPanel').style.display=t==='groups'?'block':'none';queue();$('tip').textContent=tips[t];cv.style.cursor=t==='orbit'?'grab':'crosshair';
  for(let button of $('tools').querySelectorAll('[data-t]'))button.classList.toggle('on',button.dataset.t===t);
@@ -795,6 +942,7 @@ function trace(x,y){
 }
 cv.oncontextmenu=e=>e.preventDefault();
 cv.onpointerdown=e=>{
+ if(restoreTimer)finishMotion();
  if(!n||busy||pointer)return;status();cv.setPointerCapture(e.pointerId);
  let [x,y]=coords(e);pointer={x,y,orbit:tool==='orbit'||e.shiftKey||e.button!==0};
  if(!pointer.orbit&&tool==='groups'){pointer=null;paintGroup(x,y);return}
@@ -805,13 +953,13 @@ cv.onpointermove=e=>{
  let [x,y]=coords(e);
  if(tool!=='orbit'&&tool!=='bucket'&&tool!=='groups'&&!e.shiftKey){let s=$('ring').style;s.display='block';s.left=e.offsetX+'px';s.top=e.offsetY+'px';s.width=s.height=2*$('radius').value+'px'}
  if(!pointer)return;
- if(pointer.orbit){yaw+=(x-pointer.x)*.009;pitch=Math.min(1.57,Math.max(-1.57,pitch+(y-pointer.y)*.009));render()}
+ if(pointer.orbit){yaw+=(x-pointer.x)*.009;pitch=Math.min(1.57,Math.max(-1.57,pitch+(y-pointer.y)*.009));previewMotion()}
  else trace(x,y);
  pointer.x=x;pointer.y=y
 };
 cv.onpointerleave=()=>$('ring').style.display='none';
-cv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>{pointer=null;stroke=null;queue()};
-cv.onwheel=e=>{e.preventDefault();zoom=Math.min(6,Math.max(.4,zoom*Math.exp(-e.deltaY*.001)));render()};
+cv.onpointerup=cv.onpointercancel=cv.onlostpointercapture=()=>{if(pointer?.orbit)finishMotion();pointer=null;stroke=null;queue()};
+cv.onwheel=e=>{e.preventDefault();zoom=Math.min(6,Math.max(.4,zoom*Math.exp(-e.deltaY*.001)));previewMotion();if(n>500000){clearTimeout(restoreTimer);restoreTimer=setTimeout(finishMotion,160)}};
 $('tools').onclick=e=>{if(e.target.dataset.t)selectTool(e.target.dataset.t)};
 $('radius').oninput=()=>$('px').textContent=$('radius').value+' px';$('radius').oninput();
 $('undo').onclick=()=>{if(undo.length){[mask,fade]=undo.pop();draw()}};
@@ -834,12 +982,22 @@ function discard(){return !dirty||confirm('Discard current brush strokes and rel
 $('refresh').onclick=()=>{if(discard())send('list')};
 $('object').onchange=()=>{if(!discard()){$('object').value=current;return}send('mesh')};
 function receive(m){
+ if(m.draft===undefined){
+  if(m.progress||m.streamed||stopped){
+   try{return consume(m)}catch(e){orca.postMessage({action:'cancel'});return stopLoad(e.message)}
+  }
+  $('loading').hidden=true;batch=null
+ }
  busy=false;$('busy').textContent='';$('refresh').disabled=false;$('object').disabled=false;document.querySelector('.layout').inert=!n;
  if(m.error){clearInterval(retry);status(m.error,true);if(current&&n)$('object').value=current;draw();return}
  if(m.project){clearInterval(retry);
  project=m.project;regions=[];active=0;n=0;dirty=false;changeSource(false,project.spools);
  $('height').textContent=project.height+' mm';$('object').replaceChildren(...project.objects.map(o=>new Option(o.name,o.id)));send('mesh');return}
- if(m.mesh){document.querySelector('.layout').inert=false;graph=null;topology=unpack(m.topology,Uint32Array);current=$('object').value;loadMesh(m.mesh);setGroups(m);selectTool(groupFaces?'groups':'orbit')}
+ if(m.mesh){document.querySelector('.layout').inert=false;current=$('object').value;
+ if(m.prepared){
+  mask=new Uint8Array(n);fade=new Uint8Array(n);undo=[];dirty=false;regions=[];zoom=1;active=0;addRegion();resize()
+ }else{graph=null;topology=unpack(m.topology,Uint32Array);loadMesh(m.mesh)}
+ setGroups(m);selectTool(groupFaces?'groups':'orbit')}
  if(!m.mesh&&m.groupData){setGroups(m);selectTool('groups');status('Loaded '+groupTotal+' groups. Existing strokes kept.')}
  if(m.live){changeSource(true,m.live);if(m.live.length<m.detected)status('Only '+m.live.length+' of '+m.detected+' spools matched. Check presets in Prepare.',true)}
  if(m.ok){dirty=false;status(m.ok)}
@@ -856,11 +1014,15 @@ connect();
 def snapshot(z,project,oid):
     cfg,model,fs,objs=project
     mesh=list(parts(z,project,oid))
+    return mesh,mesh_stamp(mesh,project)
+
+def mesh_stamp(mesh,project):
+    cfg,model,fs,objs=project
     stamp=hashlib.sha256()
     for path,_,_,data,_ in mesh:stamp.update(data)
     stamp.update(ET.tostring(model.find(CORE+'build')))
     stamp.update(str(fs).encode())
-    return mesh,stamp.hexdigest()
+    return stamp.hexdigest()
 
 
 # Prism Groups 0.4.1 hashes welded ORIGINAL triangle indices and the vertex XML.
@@ -990,6 +1152,100 @@ def export_groups(studio,changes,fs):
 
 
 
+def memory_budget(renderer):
+    # Read available physical memory, never change system settings.
+    import os
+    available=0
+    try:
+        if os.name=='nt':
+            import ctypes
+            stats=(ctypes.c_uint64*8)()
+            stats[0]=ctypes.sizeof(stats)
+            if ctypes.WinDLL('kernel32').GlobalMemoryStatusEx(ctypes.byref(stats)):
+                available=stats[2]
+        elif hasattr(os,'sysconf'):
+            available=os.sysconf('SC_AVPHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
+    except Exception:
+        pass
+    heap=int(renderer or 2**31)
+    return min((available or 3*2**30)*.70,heap*2)
+
+def staged(z,project,oid,msg):
+    yield {'progress':'Reading geometry…'}
+    budget=memory_budget(msg.get('heap'))
+    mesh=[]
+    for part in parts(z,project,oid,True,budget):
+        if isinstance(part,dict):yield part
+        else:mesh.append(part)
+    stamp=mesh_stamp(mesh,project)
+    count=sum(data.count(b'<triangle')-data.count(b'<triangles') for _,_,_,data,_ in mesh)
+    if not count:raise PaintError('No triangles found.')
+    if count*375>budget:
+        raise PaintError(f'{count:,} triangles need more free memory. Close other applications and refresh.')
+    if count<=500000:
+        return mesh,stamp,None
+    # Preserve source order and hash the same base64 stream as Prism Groups.
+    # Every chunk of welded triangle indices is a multiple of three bytes.
+    geo=hashlib.sha256()
+    old=hashlib.sha256()
+    legacy_links=bytearray()
+    welded=array.array('I')
+    verts=array.array('f')
+    ids=array.array('I')
+    done=base=0
+    for _,_,_,data,vs in mesh:
+        lookup={}
+        local=array.array('I')
+        for i,v in enumerate(vs):
+            local.append(lookup.setdefault(v,3*done+len(lookup)))
+            if i and not i%100000:yield {'progress':f'Indexing vertices · {i:,} / {len(vs):,}'}
+        del lookup
+        for match in TRI.finditer(data):
+            tag=match[0]
+            indices=sorted(IDX.findall(tag))
+            if len(indices)!=3:raise PaintError('Invalid triangle.')
+            for _,k in indices:
+                j=int(k)
+                verts.extend(vs[j])
+                welded.append(local[j])
+                ids.append(base+j)
+            ids.append(1)
+            done+=1
+            if done%60000==0 or done==count:
+                links=base64.b64encode(welded)
+                geo.update(links)
+                if count<=1000000:
+                    old.update(base64.b64encode(verts))
+                    legacy_links.extend(links)
+                packet=dict(progress=f'Loading faces · {done:,} / {count:,}',total=count,done=done,
+                            xyz=base64.b64encode(verts).decode(),links=base64.b64encode(ids).decode())
+                yield packet
+                verts=array.array('f')
+                ids=array.array('I')
+                welded=array.array('I')
+        base+=len(vs)
+    if done!=count:raise PaintError('Triangle count changed during load.')
+    for _,_,_,data,_ in mesh:
+        start=data.index(b'<vertices')
+        geo.update(memoryview(data)[start:data.index(b'</vertices>',start)])
+    key=geo.hexdigest()
+    old.update(legacy_links)
+    old.update(str(project[2]).encode())
+    return mesh,stamp,dict(streamed=True,count=count,key=key,legacy=old.hexdigest() if count<=1000000 else 'dense-'+key)
+
+
+def rewrite_faces(data,edit):
+    # Bound temporary replacement lists when saving a dense mesh.
+    import io
+    out=io.BytesIO()
+    start=0
+    while start<len(data):
+        end=data.find(b'<triangle',start+4194304)
+        if end<0:end=len(data)
+        out.write(TRI.sub(edit,data[start:end]))
+        start=end
+    return out.getvalue()
+
 class Studio:
     def __init__(self,storage):
         self.storage=Path(storage)
@@ -1000,6 +1256,33 @@ class Studio:
         self.groups=None
 
     def handle(self,msg):
+        action=msg.get('action')
+        if action=='draft':return self.process_one(msg)
+        if action=='cancel':
+            if getattr(self,'pending',None):self.pending.close()
+            self.pending=None
+            self.cache=None
+            return {'error':'Loading cancelled. Refresh to reload.'}
+        try:
+            if action!='next':
+                if getattr(self,'pending',None):self.pending.close()
+                self.pending=self.process(msg)
+            if not getattr(self,'pending',None):return {'error':'Refresh to reload the model.'}
+            return next(self.pending)
+        except StopIteration as end:
+            self.pending=None
+            return end.value
+        except Exception as e:
+            self.pending=None
+            return {'error':str(e) or 'Not enough memory to load this model.'}
+
+    def process_one(self,msg):
+        job=self.process(dict(msg,stream=False))
+        try:next(job)
+        except StopIteration as end:return end.value
+        raise PaintError('Stream required.')
+
+    def process(self,msg):
         try:
             action=msg['action']
             if action=='importGroups':
@@ -1028,13 +1311,23 @@ class Studio:
                                            'height':cfg.get('layer_height','?'),'free':32-len(cfg['filament_colour'])}}
                     oid=msg['object']
                     if fs!=self.fs:raise PaintError("The filament list changed. Refresh first.")
-                    mesh,stamp=snapshot(z,project,oid)
+                    large=None
+                    if action=='mesh' and msg.get('stream'):
+                        mesh,stamp,large=yield from staged(z,project,oid,msg)
+                    else:mesh,stamp=snapshot(z,project,oid)
                     if action=='mesh':
-                        blob,step,count,topology=preview(mesh)
-                        self.cache=(oid,stamp,step,count)
-                        self.group_key,self.legacy_key=group_identity(mesh,topology,fs)
-                        self.groups=None
-                        result={'mesh':blob,'count':count,'topology':topology}
+                        if large:
+                            result=large
+                            self.cache=(oid,stamp,float('inf'),result['count'])
+                            self.group_key=(result['key'],result['count'])
+                            self.legacy_key=result.pop('legacy')
+                            self.groups=None
+                        else:
+                            blob,step,count,topology=preview(mesh)
+                            self.cache=(oid,stamp,step,count)
+                            self.group_key,self.legacy_key=group_identity(mesh,topology,fs)
+                            self.groups=None
+                            result={'mesh':blob,'count':count,'topology':topology}
                         try:
                             result.update(group_info(self,*group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key)))
                         except Exception:
@@ -1060,10 +1353,19 @@ class Studio:
                     edits=paint_mesh(mesh,step,count,regions,base64.b64decode(msg['mask'],validate=True),plans,fade)
                     changes={PROJECT:json.dumps(cfg,ensure_ascii=False,indent=2).encode()}
                     export_groups(self,changes,fs)
+                    del mesh
                     for path,patches in edits.items():
                         raw=z.read(path)
-                        for start,end,b in sorted(patches,reverse=True):raw=raw[:start]+b+raw[end:]
-                        changes[path]=raw
+                        view=memoryview(raw)
+                        pieces=[]
+                        pos=0
+                        for start,end,b in sorted(patches):
+                            pieces.extend((view[pos:start],b))
+                            pos=end
+                        pieces.append(view[pos:])
+                        changes[path]=b''.join(pieces)
+                        del view,pieces,raw
+                    edits.clear()
                     name=Path(plater.project_path() or 'Model').stem or 'Model'
                     result=write_copy(z,self.storage/(name+'.3mf'),changes,'prism')
             return {'ok':'Saved. Open as project in OrcaSlicer and verify tool mapping in Preview. File: '+str(result)}

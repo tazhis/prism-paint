@@ -14,7 +14,7 @@ Paint a gradient along a curved brush stroke or fill a surface with a blend that
 
 ![Radial bucket fill](Prism-Bucket.png)
 
-## Face Groups in 1.1.0
+## Face Groups
 
 1. Save the groups in Prism Groups. Open the same mesh in Prism Paint and select **Face Groups**.
 2. Use **Reload groups** after editing the segmentation. If automatic detection is unavailable, choose **Import groups** and select the matching editable 3MF, .groups or .draft file. Changing the mesh can prevent a match.
@@ -25,7 +25,7 @@ Paint a gradient along a curved brush stroke or fill a surface with a blend that
 
 The preview approximates color. Mixed slots alternate physical filaments on whole layers. This affects all mixed colors in the copy. Opacity, orientation and layer height affect the print. More steps use more slots and can increase tool changes. Reduce steps if the project reaches 32 slots.
 
-The editor supports up to 12 regions and 1,000,000 preview triangles. Separate shared instances before painting. Detailed existing paint intersecting a brush boundary and projects with native gradient slots may need a clean working copy. Gray indicates areas outside your new selection.
+The editor supports up to 12 regions. Separate shared instances before painting. Detailed existing paint intersecting a brush boundary and projects with native gradient slots may need a clean working copy. Gray indicates areas outside your new selection.
 
 Tested with the OrcaSlicer 2.5.3 Windows slicer and the Creator 5 profile. The UI was exercised in a browser test harness. Four-tool slicing passed for directional, curved and radial samples. Physical print quality and other operating systems remain unverified.
 
@@ -38,3 +38,12 @@ On request the plugin reads the object list and AFC lane status. It does not sen
 ## Credits and feedback
 
 Published by [tazhis](https://github.com/tazhis). The 3MF and mixed-filament helpers were adapted from Four Color Gradient. Prism Paint is an independent community plugin. Report issues with your OrcaSlicer version, operating system, steps and a small non-sensitive test case. Remove private printer and project data before sharing.
+
+
+## Dense models
+
+Large meshes now load in batches with progress and a Cancel loading button. An estimate of available memory replaces the fixed one-million-triangle limit. While you orbit, the viewer displays sampled points and restores the full surface when you stop. Export keeps the original triangles. On models above 500,000 triangles the brush works at native face resolution without extra preview subdivisions.
+
+The memory check uses available physical memory where supported and a browser memory estimate. On Windows the plugin reads the system memory counters with GlobalMemoryStatusEx. The estimate cannot guarantee that every file fits. Save the plate before loading a large object. Initial Orca export, some editing operations and final 3MF writing can still take time and cannot be cancelled from the loading panel.
+
+Browser tests covered synthetic curved grids up to 10 million triangles. A separate 3MF round-trip test verified original geometry and unchanged unselected faces on a 1,048,576-triangle grid. These tests used a simulated host. Real-world performance depends on mesh complexity, available memory and the embedded browser.
