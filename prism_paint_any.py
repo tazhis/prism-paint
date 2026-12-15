@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint color textures and gradients on face groups, brush strokes or whole models."
-# version = "1.5.1"
+# version = "1.5.2"
 # ///
 
 import json
@@ -1442,7 +1442,11 @@ import io, zlib
 
 def group_identity(mesh,topology,fs):
     native=array.array('I')
-    native.frombytes(base64.b64decode(topology))
+    raw = base64.b64decode(topology, validate=True)
+    if not raw or len(raw) % (4*native.itemsize):
+        raise PaintError('Invalid mesh topology. Refresh the model.')
+    native.frombytes(raw)
+    del raw
     welded=array.array('I')
     points=array.array('f')
     vertex_map=array.array('I')

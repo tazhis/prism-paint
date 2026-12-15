@@ -125,3 +125,8 @@ class Moonraker(unittest.TestCase):
                     'http://[::1]/printer','file:///tmp','http://printer?x','http://printer#abc','http://[127.0.0.1]']:
             with self.assertRaises(p.PaintError):
                 p.printer_url(url)
+
+    def test_invalid_topology(self):
+        for raw in [b'', bytes(3), bytes(12)]:
+            with self.assertRaises(p.PaintError):
+                p.group_identity([], base64.b64encode(raw), [])
