@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint gradients on Prism Groups face groups, brush strokes or whole models."
-# version = "1.2.1"
+# version = "1.3.0"
 # ///
 
 import json
@@ -239,17 +239,50 @@ def fixed_mix_slots(config):
     return recipes
 
 
-def write_copy(archive, source, changes, label="gradient"):
-    # Exclusive creation protects the original and any previously exported copies.
-    numbered = 1
-    while True:
-        suffix = "" if numbered == 1 else f"-{numbered}"
-        output = source.with_name(f"{source.stem}-{label}{suffix}.3mf")
-        try:
-            output_file = output.open("xb")
-            break
-        except FileExistsError:
-            numbered += 1
+def save_destination(folder, filename):
+    directory = Path(folder)
+    if not directory.is_absolute() or not directory.is_dir():
+        raise PaintError("Choose an existing folder using its full path.")
+    name = filename.strip()
+    if name.lower().endswith(".3mf"):
+        name = name[:-4].rstrip()
+    if not name or name.endswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        raise PaintError("Enter a valid file name without a folder path.")
+    target = directory / (name + ".3mf")
+    if target.is_reserved():
+        raise PaintError("Choose another file name.")
+    if target.exists() or target.is_symlink():
+        raise PaintError("That file already exists. Choose a different name.")
+    return target
+
+
+def save_browser(studio, msg):
+    reply = {"browser": msg.get("ticket")}
+    try:
+        if msg["action"] == "saveOptions":
+            project = Path(orca.host.plater().project_path() or "Model")
+            folder = project.parent if project.is_absolute() else Path.home()
+            stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project.stem).strip() or "Model"
+            reply.update(folder=str(folder), home=str(Path.home()), storage=str(studio.storage),
+                         filename=stem + "-prism.3mf")
+        else:
+            folder = Path(msg["folder"])
+            if not folder.is_absolute():
+                raise PaintError("Enter an absolute folder path.")
+            folder = folder.resolve(strict=True)
+            names = sorted((f.name for f in folder.iterdir() if not f.name.startswith(".") and f.is_dir()),
+                           key=str.casefold)
+            reply.update(folder=str(folder), up=str(folder.parent), folders=names)
+    except Exception as exc:
+        reply["problem"] = str(exc) or "Could not open that folder."
+    return reply
+
+
+def write_copy(archive, output, changes):
+    try:
+        output_file = output.open("xb")
+    except FileExistsError:
+        raise PaintError("That file already exists. Choose a different name.") from None
     try:
         with output_file, ZipFile(output_file, "w", compression=ZIP_DEFLATED) as result:
             for entry in archive.infolist():
@@ -574,9 +607,33 @@ PAGE = r'''<!doctype html><html lang="en"><meta charset="UTF-8"><style>
 <div id="angles" class="row"><input id="angle" type="range" min="-180" max="180" value="-25" class="grow"><span id="deg"></span></div>
 <div class="row" style="margin-top:8px"><span>Steps per pair</span><select class="grow" id="steps"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></div>
 <div id="notes" class="muted" style="margin-top:8px"></div></section>
-<button id="apply" class="wide" disabled>Create painted copy</button>
+<button id="apply" class="wide" disabled>Save painted 3MF as…</button>
 <div class="muted" style="margin-top:9px">Approximate colors. Mixed shades alternate full layers throughout the project. Save your plate before opening the copy.</div>
-</aside></div></main><script>
+</aside></div></main><style>
+#saveAs{background:#20232b;color:#eff3fa;border:1px solid #48505f;border-radius:14px;padding:18px;width:min(530px,95vw);max-height:94vh;overflow:auto;color-scheme:dark}
+#saveAs::backdrop{background:#070910ac}
+#saveAs h2{font-size:18px;margin:0 0 14px}
+#saveAs nav{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+#saveAs label{display:block;font-weight:600;margin-top:12px}
+#saveAs input{display:block;background:#14161c;border:1px solid #535968;color:inherit;padding:9px;border-radius:6px;width:100%;margin-top:5px;font:inherit}
+#saveAs button{font-size:13px;padding:7px 10px}
+#saveAs #directories{max-height:26vh;overflow:auto;border-radius:6px;background:#17191f}
+#directories button{display:block;background:transparent;border:none;text-align:left;width:100%;overflow-wrap:anywhere}
+#directories button:hover,#directories button:focus{background:#30474c}
+#saveAs #confirmSave{background:#72e2cd;color:#142b2b;font-weight:bold}
+#saveNote{overflow-wrap:anywhere;color:#ffcf96;display:block;margin:8px 0}
+</style>
+<dialog id="saveAs" aria-labelledby="saveTitle">
+<h2 id="saveTitle">Save 3MF copy as…</h2>
+<nav><button id="projectFolder">Project folder</button><button id="homeFolder">Home</button><button id="storageFolder">Plugin folder</button></nav>
+<label>Folder<input id="saveFolder" autocomplete="off" spellcheck="false"></label>
+<nav><button id="browseFolder">Browse folder</button><button id="upFolder" disabled>↑ Parent</button></nav>
+<div id="directories"></div>
+<label>File name<input id="saveName" autocomplete="off" spellcheck="false"></label>
+<small id="saveNote" role="status"></small>
+<nav style="justify-content:flex-end"><button id="cancelSave">Cancel</button><button id="confirmSave">Save 3MF</button></nav>
+</dialog>
+<script>
 'use strict';
 const $=id=>document.getElementById(id),cv=$('view'),ctx=cv.getContext('2d'),tau=Math.PI/180;
 let project,spools=[],live=false,regions=[],active=0,tool='orbit',verts,mask,fade,undo=[],n=0,W,H,depth,hit,shade,pixels,centers,proj,origin,size;
@@ -982,15 +1039,76 @@ $('iso').onclick=()=>{yaw=-.55;pitch=.45;zoom=1;render()};
 $('reset').onclick=()=>{yaw=pitch=0;zoom=1;render()};
 $('project').onclick=()=>changeSource(false,project.spools);
 $('live').onclick=()=>send('lanes');
-$('apply').onclick=()=>{
+$('apply').onclick=openSave;
+function exportCopy(dest){
  draw();let used=regions.filter(r=>r.count),map=[0,...regions.map(r=>used.indexOf(r)+1)];
- send('apply',{live,regions:used.map(({ids,axis,extent,loop,steps})=>({ids,axis,extent,loop,steps})),mask:encode(mask.map(x=>map[x])),fade:encode(fade)})
+ send('apply',{...dest,live,regions:used.map(({ids,axis,extent,loop,steps})=>({ids,axis,extent,loop,steps})),mask:encode(mask.map(x=>map[x])),fade:encode(fade)})
 };
 let current;
 function discard(){return !dirty||confirm('Discard current brush strokes and reload the model?')}
 $('refresh').onclick=()=>{if(discard())send('list')};
 $('object').onchange=()=>{if(!discard()){$('object').value=current;return}send('mesh')};
+let saveTicket=0, saveOptions=null, saveParent='', saveAttempt=false;
+function requestFolder(action,folder){
+ $('directories').replaceChildren();$('upFolder').disabled=true;
+ $('saveNote').textContent='Loading…';
+ orca.postMessage({action,folder,ticket:++saveTicket})
+}
+function browseFolder(folder){
+ $('saveFolder').value=folder;
+ requestFolder('browseFolder',folder)
+}
+function openSave(){
+ if(busy||$('saveAs').open)return;
+ saveOptions=null;$('saveName').value=$('saveFolder').value='';
+ $('confirmSave').disabled=true;$('saveAs').showModal();requestFolder('saveOptions','')
+}
+function folderReply(m){
+ if(m.browser!==saveTicket||!$('saveAs').open)return;
+ if(m.problem){$('saveNote').textContent=m.problem;return}
+ $('saveFolder').value=m.folder;
+ $('saveNote').textContent='Existing files are protected. The .3mf extension is added automatically.';
+ if(m.filename){
+  saveOptions=m;$('confirmSave').disabled=false;
+  $('projectFolder').textContent=m.folder===m.home?'Default folder':'Project folder';
+  $('saveName').value=m.filename;$('saveName').focus();$('saveName').setSelectionRange(0,m.filename.length-4);
+  return
+ }
+ saveParent=m.up;$('upFolder').disabled=m.up===m.folder;
+ const separator=m.folder.startsWith('/')?'/':'\\';
+ for(const name of m.folders){
+  const btn=document.createElement('button');btn.textContent='▸  '+name;
+  btn.onclick=()=>browseFolder(m.folder+(m.folder.endsWith(separator)?'':separator)+name);
+  $('directories').append(btn)
+ }
+ if(!m.folders.length)$('saveNote').textContent='No subfolders. You can save here.'
+}
+$('saveFolder').oninput=()=>{saveTicket++;$('directories').replaceChildren();$('upFolder').disabled=true;$('saveNote').textContent=''};
+$('saveFolder').onkeydown=e=>{if(e.key==='Enter')$('browseFolder').click()};
+$('browseFolder').onclick=()=>browseFolder($('saveFolder').value);
+$('upFolder').onclick=()=>browseFolder(saveParent);
+for(const [id,key] of [['homeFolder','home'],['projectFolder','folder'],['storageFolder','storage']]){
+ $(id).onclick=()=>{if(saveOptions)browseFolder(saveOptions[key])}
+}
+$('cancelSave').onclick=()=>$('saveAs').close();
+$('saveName').onkeydown=e=>{if(e.key==='Enter')$('confirmSave').click()};
+$('confirmSave').onclick=()=>{
+ if(busy||!saveOptions)return;
+ const folder=$('saveFolder').value,filename=$('saveName').value.trim();
+ if(!folder||!filename){$('saveNote').textContent='Choose a folder and enter a file name.';return}
+ $('saveAs').close();saveAttempt=true;exportCopy({folder,filename})
+};
+function handleSaveReply(m){
+ if(m.browser!==undefined){folderReply(m);return true}
+ if(saveAttempt&&m.draft===undefined&&(m.error||m.ok)){
+  saveAttempt=false;
+  if(m.error){$('saveNote').textContent=m.error;$('saveAs').showModal();$('saveName').focus()}
+ }
+ return false
+}
+
 function receive(m){
+ if(handleSaveReply(m))return;
  if(m.draft===undefined){
   if(m.progress||m.streamed||stopped){
    try{return consume(m)}catch(e){orca.postMessage({action:'cancel'});return stopLoad(e.message)}
@@ -1266,6 +1384,7 @@ class Studio:
 
     def handle(self,msg):
         action=msg.get('action')
+        if action in ('saveOptions','browseFolder'):return save_browser(self,msg)
         if action=='draft':return self.process_one(msg)
         if action=='cancel':
             if getattr(self,'pending',None):self.pending.close()
@@ -1305,6 +1424,7 @@ class Studio:
                 if len(found)<2:raise PaintError("Match at least two filament presets in Prepare to the loaded materials first.")
                 self.loaded=found
                 return {'live':found,'detected':len(lanes)}
+            if action=='apply':output=save_destination(msg.get('folder',''),msg.get('filename',''))
             plater=orca.host.plater()
             if not plater.model().objects():raise PaintError("Add an object and at least two filaments in Prepare, then refresh.")
             with tempfile.TemporaryDirectory(dir=self.storage,ignore_cleanup_errors=True) as tmp:
@@ -1375,8 +1495,7 @@ class Studio:
                         changes[path]=b''.join(pieces)
                         del view,pieces,raw
                     edits.clear()
-                    name=Path(plater.project_path() or 'Model').stem or 'Model'
-                    result=write_copy(z,self.storage/(name+'.3mf'),changes,'prism')
+                    result=write_copy(z,output,changes)
             return {'ok':'Saved. Open as project in OrcaSlicer and verify tool mapping in Preview. File: '+str(result)}
         except Exception as e:
             return {'error':str(e) or 'Could not read this model. Refresh and try again.'}

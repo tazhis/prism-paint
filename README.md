@@ -10,7 +10,7 @@ Paint a gradient along a curved brush stroke or fill a surface with a blend that
 2. Save the original plate. In Prepare, add a printable object and at least two physical filament presets. Open **Prism Paint** and choose the model.
 3. Select colors in order. Drag with **Fade** to follow a stroke, choose **Brush** for directional shading or **Fill model** for a full gradient. Shift-drag rotates the view. The mouse wheel zooms.
 4. Use **Bucket** for an angular patch, a curved surface, a connected shell or an existing painted region. Adjust tolerance and toggle radial fade. Use **+ Region** for a different color sequence.
-5. Choose **Create painted copy**. Open the displayed file as a project, then slice and check the preview, tool assignments and purge requirements before printing.
+5. Choose **Save painted 3MF as…**. Open the displayed file as a project, then slice and check the preview, tool assignments and purge requirements before printing.
 
 ![Radial bucket fill](Prism-Bucket.png)
 
@@ -19,7 +19,7 @@ Paint a gradient along a curved brush stroke or fill a surface with a blend that
 1. Save the groups in Prism Groups. Open the same mesh in Prism Paint and select **Face Groups**.
 2. Use **Reload groups** after editing the segmentation. If automatic detection is unavailable, choose **Import groups** and select the matching editable 3MF, .groups or .draft file. Changing the mesh can prevent a match.
 3. Toggle **Show groups** to see the boundaries. Choose a gradient and click a group to paint all its faces, including hidden surfaces. The group tool respects locks. Use **+ Region** for another blend.
-4. Choose **Create painted copy** to export the result with the group definitions.
+4. Choose **Save painted 3MF as…** to export the result with the group definitions.
 
 ## Color and compatibility
 
@@ -47,3 +47,9 @@ Large meshes now load in batches with progress and a Cancel loading button. An e
 The memory check uses available physical memory where supported and a browser memory estimate. On Windows the plugin reads the system memory counters with GlobalMemoryStatusEx. The estimate cannot guarantee that every file fits. Save the plate before loading a large object. Initial Orca export, some editing operations and final 3MF writing can still take time and cannot be cancelled from the loading panel.
 
 Browser tests covered synthetic curved grids up to 10 million triangles. A separate 3MF round-trip test verified original geometry and unchanged unselected faces on a 1,048,576-triangle grid. These tests used a simulated host. Real-world performance depends on mesh complexity, available memory and the embedded browser.
+
+## Choosing where to save
+
+Each 3MF export opens a Save As dialog. The starting folder is the project folder, or your home folder for an untitled plate. Click **Browse folder** to explore subfolders, use **Parent** to move up, or paste a full folder path. Choose a name and click **Save 3MF**. OrcaSlicer may ask for folder access. If needed, choose **Plugin folder** instead.
+
+Prism adds the .3mf extension and protects existing files. Cancel or press Escape to return to editing.
