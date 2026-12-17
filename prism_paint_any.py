@@ -6,7 +6,7 @@
 # name = "Prism Paint"
 # author = "tazhis"
 # description = "Paint color textures and gradients on face groups, brush strokes or whole models."
-# version = "1.5.2"
+# version = "1.5.3"
 # ///
 
 import json
@@ -134,6 +134,8 @@ def read_project(archive):
                         "name": metadata(obj, "name", f"Object {index}")})
     if not objects:
         raise PaintError("The current project has no printable objects.")
+    for obj in objects:
+        if len(objects)>1:obj['name']=f"#{obj['id']} · {obj['name']}"
     return config, model, filaments, objects
 
 
@@ -385,6 +387,117 @@ def children(a,b,c):
     return ((a,d,f),(d,b,e),(e,c,f),(d,e,f))
 
 
+def component_path(comp):
+    rel=comp.get(PRODUCTION+'path')
+    return posixpath.normpath(posixpath.join('3D',rel)).lstrip('/') if rel else MODEL
+
+
+def component_refs(model,obj):
+    root=model.find(f"{CORE}resources/{CORE}object[@id='{obj['model_id']}']")
+    if root is None:raise PaintError('Missing object in the model resources.')
+    comps=root.findall(f'{CORE}components/{CORE}component')
+    settings=obj['settings'].findall('part')
+    seen={}
+    for comp in comps or [None]:
+        path,key,local=MODEL,obj['model_id'],IDENTITY
+        if comp is not None:
+            path,key,local=component_path(comp),comp.get('objectid'),transform(comp)
+        candidates=[p for p in settings if p.get('id')==key]
+        index=seen.get(key,0)
+        seen[key]=index+1
+        setting=candidates[min(index,len(candidates)-1)] if candidates else None
+        if setting is not None and setting.get('subtype','normal_part')!='normal_part':continue
+        yield path,key,local,comp,setting
+
+
+def scoped_key(key,oid,objects):
+    if len(objects)<2:return key
+    return hashlib.sha256(f'prism:{oid}:{key}'.encode()).hexdigest()
+
+
+def save_mesh_edits(z,project,oid,edits,changes):
+    """Assign a private resource to each edited use of a shared mesh in the output only."""
+    if not edits:return
+    import copy,uuid
+    from collections import Counter,deque
+    _,model,_,objects=project
+    obj=next(o for o in objects if o['id']==oid)
+    components=list(model.iter(CORE+'component'))
+    usage=Counter((component_path(c),c.get('objectid')) for c in components)
+    usage.update((MODEL,b.get('objectid')) for b in model.findall(f'{CORE}build/{CORE}item'))
+    pending={path:deque(rows) for path,rows in edits.items()}
+    patches={}
+    replacements={}
+    settings=None
+    refs=list(component_refs(model,obj))
+    remaining=Counter((path,key) for path,key,*_ in refs)
+    retained=set()
+    source={}
+    used=[int(k) for _,k in usage]
+    used.extend(int(e.get('id')) for e in model.find(CORE+'resources') if e.get('id'))
+    last=max(used,default=0)
+    for path,key,_,comp,part in refs:
+        start,end,data=pending[path].popleft()
+        remaining[path,key]-=1
+        if usage[path,key]==1:
+            patches.setdefault(path,[]).append((start,end,data))
+            continue
+        if comp is None:raise PaintError('A build item is also used as a part. Separate that instance in Prepare.')
+        if path not in source:
+            source[path]=z.read(path)
+            last=max(last,max((int(v) for v in re.findall(rb'<object\b[^>]*?\sid\s*=\s*["\x27](\d+)',source[path])),default=0))
+        raw=source[path]
+        if memoryview(raw)[start:end]==data:
+            retained.add((path,key))
+            continue
+        usage[path,key]-=1
+        if settings is None:
+            settings=ET.fromstring(z.read(MODEL_SETTINGS))
+            target=settings.find(f"object[@id='{obj['model_id']}']")
+            original=list(obj['settings'])
+            by_index=list(target)
+            for node in settings.iter():
+                if node.tag in ('object','part') and node.get('id','').isdigit():last=max(last,int(node.get('id')))
+        last+=1
+        new=str(last)
+        replacements[comp]=new
+        head,sep,tail=data.partition(b'>')
+        head,n=re.subn(rb'(\sid\s*=\s*["\x27])\d+',lambda m:m[1]+new.encode(),head,count=1)
+        if n!=1 or not sep:raise PaintError('Cannot isolate the selected mesh.')
+        head=re.sub(rb'(\s[\w.-]+:UUID\s*=\s*["\x27])[^"\x27]+',lambda m:m[1]+str(uuid.uuid4()).encode(),head)
+        at=raw.rfind(b'</resources>')
+        if at<end:raise PaintError('Missing resource table in the model.')
+        patches.setdefault(path,[]).append((at,at,head+sep+tail))
+        if part is not None:
+            old=by_index[original.index(part)]
+            if sum(p.get('id')==key for p in original if p.tag=='part')==1 and (remaining[path,key] or (path,key) in retained):
+                old=copy.deepcopy(old)
+                target.append(old)
+            old.set('id',new)
+    if any(pending.values()):raise PaintError('Mesh layout changed. Refresh first.')
+    if replacements:
+        raw=source.get(MODEL) or z.read(MODEL)
+        tags=list(re.finditer(rb'<component\s[^>]*>',raw))
+        if len(tags)!=len(components):raise PaintError('Cannot match the assembly references.')
+        for comp,tag in zip(components,tags):
+            if comp not in replacements:continue
+            data,n=re.subn(rb'(\sobjectid\s*=\s*["\x27])\d+',lambda m:m[1]+replacements[comp].encode(),tag[0],count=1)
+            if n!=1:raise PaintError('Cannot redirect the selected part.')
+            patches.setdefault(MODEL,[]).append((tag.start(),tag.end(),data))
+        changes[MODEL_SETTINGS]=ET.tostring(settings,encoding='utf-8',xml_declaration=True)
+    for path,rows in patches.items():
+        view=memoryview(source.pop(path,None) or z.read(path))
+        pos=0
+        pieces=[]
+        for start,end,data in sorted(rows,key=lambda r:r[0]):
+            if start<pos:raise PaintError('Overlapping mesh edits. Refresh first.')
+            pieces.extend((view[pos:start],data))
+            pos=end
+        pieces.append(view[pos:])
+        changes[path]=b''.join(pieces)
+
+
+
 def parts(z,project,oid,stream=False,budget=None):
     cfg,model,fs,objects=project
     obj=next((o for o in objects if o['id']==oid),None)
@@ -393,25 +506,7 @@ def parts(z,project,oid,stream=False,budget=None):
     if len(items)!=1 or len(obj['items'])!=1:
         raise PaintError("Make this instance independent in Prepare before painting.")
     build=transform(items[0])
-    root=model.find(f"{CORE}resources/{CORE}object[@id='{obj['model_id']}']")
-    if root is None:raise PaintError('Missing object in the model resources.')
-    comps=root.findall(f'{CORE}components/{CORE}component')
-    settings=obj['settings'].findall('part')
-    refs=[]
-    for comp in comps or [None]:
-        path=MODEL
-        key=obj['model_id']
-        local=IDENTITY
-        if comp is not None:
-            rel=comp.get(PRODUCTION+'path')
-            if rel:path=posixpath.normpath(posixpath.join('3D',rel)).lstrip('/')
-            key=comp.get('objectid')
-            local=transform(comp)
-            if sum(1 for i in model.iter(CORE+'component') if i.get('objectid')==key and i.get(PRODUCTION+'path')==rel)>1:
-                raise PaintError('Shared geometry. Make the model independent first.')
-        setting=next((p for p in settings if p.get('id')==key),None)
-        if setting is not None and setting.get('subtype','normal_part')!='normal_part':continue
-        refs.append((path,key,local))
+    refs=[row[:3] for row in component_refs(model,obj)]
     for path,key,local in refs:
         if budget and z.getinfo(path).file_size*4>budget:
             raise PaintError('Insufficient free memory for this mesh. Close other applications and refresh.')
@@ -1431,6 +1526,8 @@ def mesh_stamp(mesh,project):
     stamp=hashlib.sha256()
     for path,_,_,data,_ in mesh:stamp.update(data)
     stamp.update(ET.tostring(model.find(CORE+'build')))
+    for comp in model.iter(CORE+'component'):
+        stamp.update(repr((component_path(comp),comp.get('objectid'),transform(comp))).encode())
     stamp.update(str(fs).encode())
     return stamp.hexdigest()
 
@@ -1502,7 +1599,7 @@ def decode_groups(blob,count):
     return raw,locked
 
 
-def group_source(archive,storage,source,oid,legacy,key,count):
+def group_source(archive,storage,source,oid,legacy,key,count,original=None):
     root=storage.parent/'prism_groups'
     scope=hashlib.sha256(str((str(source or ''),oid)).encode()).hexdigest()[:20]
     def local(suffix):
@@ -1524,6 +1621,8 @@ def group_source(archive,storage,source,oid,legacy,key,count):
             if data:return data,title
         except (OSError,BadZipFile,PermissionError,RuntimeError,ValueError,KeyError):
             continue
+    if original and original!=key:
+        return group_source(archive,storage,source,oid,legacy,original,count)
     return None,''
 
 
@@ -1786,14 +1885,16 @@ class Studio:
                             self.group_key,self.legacy_key=group_identity(mesh,topology,fs)
                             self.groups=None
                             result={'mesh':blob,'count':count,'topology':topology}
+                        self.original_geo=self.group_key[0]
+                        self.group_key=(scoped_key(self.original_geo,oid,objs),self.group_key[1])
                         try:
-                            result.update(group_info(self,*group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key)))
+                            result.update(group_info(self,*group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key,self.original_geo)))
                         except Exception:
                             result.update(group_info(self,None,''))
                         return result
                     if action=='groups':
                         if not self.cache or self.cache[:2]!=(oid,stamp):raise PaintError('Model changed. Refresh first.')
-                        data,title=group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key)
+                        data,title=group_source(z,self.storage,plater.project_path(),oid,self.legacy_key,*self.group_key,self.original_geo)
                         if not data:raise PaintError('No accessible groups for this mesh. Import the matching Prism Groups 3MF.')
                         return group_info(self,data,title)
                     if action!='apply':return {}
@@ -1812,17 +1913,7 @@ class Studio:
                     changes={PROJECT:json.dumps(cfg,ensure_ascii=False,indent=2).encode()}
                     export_groups(self,changes,fs)
                     del mesh
-                    for path,patches in edits.items():
-                        raw=z.read(path)
-                        view=memoryview(raw)
-                        pieces=[]
-                        pos=0
-                        for start,end,b in sorted(patches):
-                            pieces.extend((view[pos:start],b))
-                            pos=end
-                        pieces.append(view[pos:])
-                        changes[path]=b''.join(pieces)
-                        del view,pieces,raw
+                    save_mesh_edits(z,project,oid,edits,changes)
                     edits.clear()
                     result=write_copy(z,output,changes)
             return {'ok':'Saved. Open as project in OrcaSlicer and verify tool mapping in Preview. File: '+str(result)}
